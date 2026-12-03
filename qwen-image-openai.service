@@ -1,0 +1,18 @@
+# systemd --user unit for the Qwen-Image OpenAI adapter.
+# Install: cp qwen-image-openai.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#          systemctl --user enable --now qwen-image-openai
+# Survive logout: sudo loginctl enable-linger $USER
+[Unit]
+Description=OpenAI-compatible image API in front of the Qwen-Image Gradio app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/qwen-image-openai/qwen_image_openai.py --upstream http://127.0.0.1:19181 --host 0.0.0.0 --port 19182 --model-id qwen-image-2.1
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
