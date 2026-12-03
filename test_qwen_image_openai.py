@@ -37,6 +37,8 @@ class FakeGradio:
         self.events = {}  # event_id -> (fn, data)
         self.image_bytes = FAKE_WEBP
         self.stream_delay = 0.0
+        self.gate = None  # threading.Event: when set, streams block until it is set
+        self.started = threading.Event()  # set whenever a stream starts running
         self.active = 0
         self.max_active = 0
         self.lock = threading.Lock()
@@ -93,6 +95,9 @@ class FakeGradio:
                     self.close_connection = True
                     self.wfile.write(b"event: heartbeat\ndata: null\n\n")
                     self.wfile.flush()
+                    fake.started.set()
+                    if fake.gate is not None:
+                        fake.gate.wait(30)
                     time.sleep(fake.stream_delay)
                     prompt = data[0]
                     if "FAIL" in prompt:
@@ -160,8 +165,8 @@ class FakeGradio:
         self.httpd.server_close()
 
 
-def start_adapter(upstream):
-    srv = q.Server(("127.0.0.1", 0), q.Adapter(upstream, model_id="qwen-image-2.1", timeout=30))
+def start_adapter(upstream, **kw):
+    srv = q.Server(("127.0.0.1", 0), q.Adapter(upstream, model_id="qwen-image-2.1", timeout=30, **kw))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, "http://127.0.0.1:%d" % srv.server_address[1]
 
@@ -470,6 +475,420 @@ class AdapterTests(unittest.TestCase):
         status, body = self.edit({"prompt": "FAIL now"}, [("image", "a.png", b"x")])
         self.assertOpenAIError(status, body, 500, "server_error")
         self.assertEqual(len(self.up.calls), 1)
+
+
+# --------------------------------------------------------------------------- sd.cpp native API
+
+
+def _cxx_as_bool(v, default=False):
+    """firn::json::Value::as_bool."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        return v in ("True", "true", "1") or (v not in ("False", "false", "0", "") and default)
+    return default
+
+
+def _cxx_as_string(v, default=""):
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return "True" if v else "False"
+    if isinstance(v, (int, float)):
+        return "%d" % v if float(v).is_integer() else "%g" % v
+    return default
+
+
+def _cxx_as_number(v, default=0.0):
+    if isinstance(v, bool):
+        return 1.0 if v else 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except ValueError:
+            return default
+    return default
+
+
+def _cxx_get(v, key):
+    return v.get(key) if isinstance(v, dict) else None
+
+
+def _cxx_items(v):
+    return v if isinstance(v, list) else list(v.values()) if isinstance(v, dict) else []
+
+
+def firn_capabilities(v):
+    """Line-for-line port of firn::genhttp::capabilities() (Firn app/src/GenerateBackend.cpp)."""
+    assert isinstance(v, dict)
+    assert "features" in v or "defaults" in v or "features_by_mode" in v, "not a stable-diffusion.cpp server"
+    out = {}
+    m = v.get("model")
+    if isinstance(m, dict):
+        out["model"] = _cxx_as_string(m.get("name")) or _cxx_as_string(m.get("stem"))
+    else:
+        out["model"] = _cxx_as_string(m)
+    if not out["model"]:
+        out["model"] = _cxx_as_string(v.get("current_mode"), "ready")
+
+    def strings(a, key):
+        res = []
+        for e in _cxx_items(a):
+            s = _cxx_as_string(e.get(key)) if isinstance(e, dict) else _cxx_as_string(e)
+            if s:
+                res.append(s)
+        return res
+
+    out["samplers"] = strings(v.get("samplers"), "name")
+    ups = []
+    for e in _cxx_items(v.get("upscalers")):
+        e = e if isinstance(e, dict) else {}
+        usable = _cxx_as_bool(e.get("image_upscale")) if "image_upscale" in e else _cxx_as_bool(e.get("model"))
+        if usable and _cxx_as_string(e.get("name")):
+            ups.append(_cxx_as_string(e.get("name")))
+    out["upscalers"] = ups
+    out["can_upscale"] = _cxx_as_bool(v.get("upscale")) and bool(ups)
+    out["schedulers"] = strings(v.get("schedulers"), "name")
+    loras = []
+    for e in _cxx_items(v.get("loras")):
+        name, path = _cxx_as_string(_cxx_get(e, "name")), _cxx_as_string(_cxx_get(e, "path"))
+        path = path or name
+        name = name or path
+        if path:
+            loras.append((name, path))
+    out["loras"] = loras
+
+    feat = _cxx_get(v.get("features_by_mode"), "img_gen") if "features_by_mode" in v else v.get("features")
+
+    def feature(name):
+        if isinstance(feat, dict):
+            return _cxx_as_bool(feat.get(name)) or name in feat  # the C++ really does this
+        return any(_cxx_as_string(x) == name for x in _cxx_items(feat))
+
+    out["takes_init"] = feature("init_image")
+    out["takes_mask"] = feature("mask_image")
+    out["takes_refs"] = feature("ref_images")
+    out["takes_lora"] = feature("lora")
+    lim = v.get("limits")
+    for k, src in (("min_width", "min_width"), ("max_width", "max_width"), ("min_height", "min_height"),
+                   ("max_height", "max_height"), ("max_batch", "max_batch_count")):
+        out[k] = int(_cxx_as_number(_cxx_get(lim, src)))
+    d = _cxx_get(v.get("defaults_by_mode"), "img_gen") if "defaults_by_mode" in v else v.get("defaults")
+    out["width"] = int(_cxx_as_number(_cxx_get(d, "width")))
+    out["height"] = int(_cxx_as_number(_cxx_get(d, "height")))
+    sp = _cxx_get(d, "sample_params")
+    out["steps"] = int(_cxx_as_number(_cxx_get(sp, "sample_steps")))
+    out["txt_cfg"] = _cxx_as_number(_cxx_get(_cxx_get(sp, "guidance"), "txt_cfg"))
+    out["sampler"] = _cxx_as_string(_cxx_get(sp, "sample_method"))
+    out["scheduler"] = _cxx_as_string(_cxx_get(sp, "scheduler"))
+    return out
+
+
+# Top-level keys of a real sd-server's capabilities (GET 192.168.8.217:1234, 2026-12-03).
+REAL_SDSERVER_KEYS = {
+    "current_mode", "defaults", "defaults_by_mode", "features", "features_by_mode", "limits",
+    "loras", "model", "output_formats", "output_formats_by_mode", "samplers", "schedulers",
+    "supported_modes", "upscalers",
+}
+
+
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+class NativeTests(unittest.TestCase):
+    def setUp(self):
+        self.up = FakeGradio()
+        self.srv, self.base = start_adapter(self.up.url)
+
+    def tearDown(self):
+        if self.up.gate is not None:
+            self.up.gate.set()
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.up.close()
+
+    def submit(self, **body):
+        return request(self.base + "/sdcpp/v1/img_gen", body)
+
+    def job(self, jid, base=None):
+        return request((base or self.base) + "/sdcpp/v1/jobs/" + jid)
+
+    def wait(self, jid, base=None, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status, body = self.job(jid, base)
+            self.assertEqual(status, 200, body)
+            if body["status"] in ("completed", "failed", "cancelled"):
+                return body
+            time.sleep(0.02)
+        self.fail("job %s did not finish" % jid)
+
+    def wait_status(self, jid, want, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            body = self.job(jid)[1]
+            if body["status"] == want:
+                return body
+            time.sleep(0.01)
+        self.fail("job %s never became %s" % (jid, want))
+
+    def assertNativeError(self, status, body, want_status, contains=None):
+        self.assertEqual(status, want_status, body)
+        self.assertIsInstance(body.get("error"), str, body)  # sd-server shape: {"error": "..."}
+        if contains:
+            self.assertIn(contains, body["error"])
+
+    # ---- capabilities
+
+    def test_capabilities_shape(self):
+        status, caps = request(self.base + "/sdcpp/v1/capabilities")
+        self.assertEqual(status, 200)
+        self.assertLessEqual(REAL_SDSERVER_KEYS, set(caps))  # every key a real sd-server has
+        self.assertEqual(caps["model"]["name"], "Qwen-Image 2.1")
+        self.assertEqual(caps["supported_modes"], ["img_gen"])
+        self.assertEqual(caps["current_mode"], "img_gen")
+        self.assertEqual(caps["features"], caps["features_by_mode"]["img_gen"])
+        self.assertEqual(caps["defaults"], caps["defaults_by_mode"]["img_gen"])
+        self.assertEqual(caps["output_formats"], ["webp"])
+        feats = caps["features_by_mode"]["img_gen"]
+        self.assertEqual(feats, {"ref_images": True, "cancel_queued": True})
+        for absent in ("init_image", "mask_image", "lora", "cancel_generating", "hires"):
+            self.assertIn(absent, caps["unsupported_features_by_mode"]["img_gen"])
+        self.assertEqual(caps["limits"], {"min_width": 768, "max_width": 2048, "min_height": 768,
+                                          "max_height": 2048, "max_batch_count": 1,
+                                          "max_queue_size": q.NATIVE_MAX_QUEUE})
+        self.assertNotIn("upscale", caps)
+
+    def test_capabilities_as_firn_reads_them(self):
+        caps = firn_capabilities(request(self.base + "/sdcpp/v1/capabilities")[1])
+        self.assertEqual(caps, {
+            "model": "Qwen-Image 2.1",
+            "samplers": [], "schedulers": [], "loras": [],  # combos and LoRA tree hidden
+            "upscalers": [], "can_upscale": False,  # Image > Upscale unavailable
+            "takes_init": False, "takes_mask": False,  # Fill disabled
+            "takes_refs": True,  # Edit layer + reference layers enabled
+            "takes_lora": False,
+            "min_width": 768, "max_width": 2048, "min_height": 768, "max_height": 2048,
+            "max_batch": 1,  # "At once" hidden
+            "width": 1024, "height": 1024, "steps": 30, "txt_cfg": 0.0,
+            "sampler": "default", "scheduler": "default",
+        })
+
+    def test_firn_port_flags_false_keys(self):
+        # Why features omits unsupported flags: Firn reads a present-but-false key as true.
+        self.assertTrue(firn_capabilities({"features": {"mask_image": False}})["takes_mask"])
+
+    # ---- jobs
+
+    def test_generate_roundtrip(self):
+        status, sub = self.submit(prompt="a wolf", width=1344, height=768, seed=42,
+                                  sample_params={"sample_steps": 20, "sample_method": "euler",
+                                                 "guidance": {"txt_cfg": 7}},
+                                  negative_prompt="ugly", strength=0.75, some_unknown={"x": 1})
+        self.assertEqual(status, 202, sub)
+        self.assertEqual(sub["kind"], "img_gen")
+        self.assertEqual(sub["status"], "queued")
+        self.assertTrue(sub["id"].startswith("job_"))
+        self.assertEqual(sub["poll_url"], "/sdcpp/v1/jobs/" + sub["id"])
+        self.assertIsInstance(sub["created"], int)
+        done = self.wait(sub["id"])
+        self.assertEqual(done["status"], "completed", done)
+        self.assertEqual(done["progress"], 1.0)
+        self.assertIsNone(done["error"])
+        self.assertIsInstance(done["started"], int)
+        self.assertIsInstance(done["completed"], int)
+        self.assertEqual(done["queue_position"], 0)
+        res = done["result"]
+        self.assertEqual(base64.b64decode(res["images"][0]["b64_json"]), FAKE_WEBP)
+        self.assertEqual(res["images"][0]["index"], 0)
+        self.assertEqual(res["output_format"], "webp")
+        self.assertEqual((res["seed"], res["steps"], res["size"]), (42, 20, "1344x756"))
+        self.assertEqual((res["width"], res["height"], res["mode"]), (1344, 756, "generate"))
+        self.assertEqual(self.up.calls, [("generate", ["a wolf", "16:9", 1344, 20, 42])])
+
+    def test_generate_defaults_and_clamps(self):
+        jid = self.submit(prompt="plain")[1]["id"]
+        self.assertEqual(self.wait(jid)["status"], "completed")
+        self.assertEqual(self.up.calls[-1], ("generate", ["plain", "1:1", 1024, 30, -1]))
+        jid = self.submit(prompt="big", width=4096, height=4096, seed=-5,
+                          sample_params={"sample_steps": 999})[1]["id"]
+        self.wait(jid)
+        self.assertEqual(self.up.calls[-1], ("generate", ["big", "1:1", 2048, q.STEPS_MAX, -1]))
+
+    def test_ref_images_route_to_edit_in_order(self):
+        a = FAKE_PNG
+        b = b"\xff\xd8\xff\xe0" + bytes(range(256)) + b"\r\n--"
+        c = b"RIFF\x00\x00\x00\x00WEBP" + b"third"
+        status, sub = self.submit(prompt="put the hat from picture 2 on the dog", width=1536,
+                                  height=1024, seed=7, sample_params={"sample_steps": 12},
+                                  ref_images=[b64(a), "data:image/jpeg;base64," + b64(b), b64(c)])
+        self.assertEqual(status, 202, sub)
+        done = self.wait(sub["id"])
+        self.assertEqual(done["status"], "completed", done)
+        self.assertEqual(base64.b64decode(done["result"]["images"][0]["b64_json"]), FAKE_WEBP)
+        self.assertEqual(done["result"]["mode"], "edit")
+        self.assertEqual([u[1] for u in self.up.uploads], [a, b, c])
+        self.assertEqual([u[0] for u in self.up.uploads], ["ref_0.png", "ref_1.jpeg", "ref_2.webp"])
+        fn, data = self.up.calls[-1]
+        self.assertEqual(fn, "edit")
+        self.assertEqual(data[0], "put the hat from picture 2 on the dog")
+        self.assertEqual([self.up.files[f["path"]] for f in data[1]], [a, b, c])
+        self.assertTrue(all(f["meta"] == {"_type": "gradio.FileData"} for f in data[1]))
+        self.assertEqual(data[2:], [1536, 12, 7])
+
+    def test_init_and_mask_rejected(self):
+        for field in ("init_image", "mask_image"):
+            status, body = self.submit(prompt="x", **{field: b64(FAKE_PNG)})
+            self.assertNativeError(status, body, 400, "ref_images")
+            self.assertIn(field, body["error"])
+        # null / empty values are what a client sends when it has nothing: accepted
+        status, body = self.submit(prompt="x", init_image=None, mask_image="", ref_images=[])
+        self.assertEqual(status, 202, body)
+        self.wait(body["id"])
+        self.assertEqual([c[0] for c in self.up.calls], ["generate"])
+
+    def test_submission_errors(self):
+        status, body = request(self.base + "/sdcpp/v1/img_gen", b"", {"Content-Type": "application/json"})
+        self.assertNativeError(status, body, 400, "empty body")
+        status, body = request(self.base + "/sdcpp/v1/img_gen", b"{nope", {"Content-Type": "application/json"})
+        self.assertNativeError(status, body, 400, "invalid json")
+        status, body = request(self.base + "/sdcpp/v1/img_gen", b"[1]", {"Content-Type": "application/json"})
+        self.assertNativeError(status, body, 400)
+        self.assertNativeError(*self.submit(width=512), want_status=400, contains="prompt")
+        self.assertNativeError(*self.submit(prompt="x", ref_images=["!!not base64!!"]),
+                               want_status=400, contains="ref_images[0]")
+        self.assertNativeError(*self.submit(prompt="x", ref_images="abc"), want_status=400)
+        self.assertNativeError(*self.submit(prompt="x", batch_count=2), want_status=400, contains="batch_count")
+        self.assertNativeError(*self.submit(prompt="x", lora=[{"path": "a", "multiplier": 1}]),
+                               want_status=400, contains="lora")
+        self.assertNativeError(*self.submit(prompt="x", control_image=b64(FAKE_PNG)), want_status=400)
+        self.assertNativeError(*self.submit(prompt="x", seed="abc"), want_status=400)
+        self.assertEqual(self.up.calls, [])
+
+    def test_failed_job(self):
+        jid = self.submit(prompt="please FAIL")[1]["id"]
+        done = self.wait(jid)
+        self.assertEqual(done["status"], "failed")
+        self.assertIsNone(done["result"])
+        self.assertEqual(done["error"]["code"], "generation_failed")
+        self.assertIn("CUDA out of memory", done["error"]["message"])
+        # the worker survives a failure
+        jid = self.submit(prompt="fine")[1]["id"]
+        self.assertEqual(self.wait(jid)["status"], "completed")
+
+    def test_cancel_queued_not_generating(self):
+        self.up.gate = threading.Event()
+        first = self.submit(prompt="first")[1]["id"]
+        second = self.submit(prompt="second")[1]["id"]
+        gen = self.wait_status(first, "generating")
+        self.assertEqual(gen["queue_position"], 0)
+        self.assertGreaterEqual(gen["progress"], 0.0)
+        self.assertLess(gen["progress"], 1.0)
+        queued = self.job(second)[1]
+        self.assertEqual((queued["status"], queued["queue_position"], queued["progress"]), ("queued", 1, 0.0))
+
+        status, body = request(self.base + "/sdcpp/v1/jobs/%s/cancel" % first, {})
+        self.assertNativeError(status, body, 409, "generating")
+        status, body = request(self.base + "/sdcpp/v1/jobs/%s/cancel" % second, {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["status"], "cancelled")
+        self.assertEqual(body["error"], {"code": "cancelled", "message": "job cancelled by client"})
+
+        self.up.gate.set()
+        self.assertEqual(self.wait(first)["status"], "completed")
+        self.assertEqual(self.wait(second)["status"], "cancelled")
+        time.sleep(0.2)
+        self.assertEqual([c[1][0] for c in self.up.calls], ["first"])  # second never ran
+        # cancelling a finished job is a no-op that returns it
+        status, body = request(self.base + "/sdcpp/v1/jobs/%s/cancel" % first, {})
+        self.assertEqual((status, body["status"]), (200, "completed"))
+
+    def test_fifo_and_shared_lock_with_openai(self):
+        self.up.stream_delay = 0.15
+        results = {}
+
+        def openai(tag):
+            results[tag] = request(self.base + "/v1/images/generations", {"prompt": tag})
+
+        t1 = threading.Thread(target=openai, args=("oa-1",))
+        t1.start()
+        self.up.started.wait(5)  # the OpenAI request holds the upstream
+        ids = [self.submit(prompt="native-%d" % i)[1]["id"] for i in range(3)]
+        t2 = threading.Thread(target=openai, args=("oa-2",))
+        t2.start()
+        for jid in ids:
+            self.assertEqual(self.wait(jid)["status"], "completed")
+        t1.join()
+        t2.join()
+        self.assertEqual(results["oa-1"][0], 200)
+        self.assertEqual(results["oa-2"][0], 200)
+        self.assertEqual(self.up.max_active, 1)  # never two upstream jobs at once
+        order = [c[1][0] for c in self.up.calls]
+        self.assertEqual(order[0], "oa-1")
+        self.assertEqual([p for p in order if p.startswith("native")],
+                         ["native-0", "native-1", "native-2"])  # FIFO among native jobs
+        self.assertEqual(len(order), 5)
+
+    def test_queue_full(self):
+        self.up.gate = threading.Event()
+        srv, base = start_adapter(self.up.url, max_queue=2)
+        try:
+            for i in range(2):
+                status, _ = request(base + "/sdcpp/v1/img_gen", {"prompt": "p%d" % i})
+                self.assertEqual(status, 202)
+            status, body = request(base + "/sdcpp/v1/img_gen", {"prompt": "p2"})
+            self.assertNativeError(status, body, 429, "queue is full")
+            caps = request(base + "/sdcpp/v1/capabilities")[1]
+            self.assertEqual(caps["limits"]["max_queue_size"], 2)
+        finally:
+            self.up.gate.set()
+            time.sleep(0.3)
+            srv.shutdown()
+            srv.server_close()
+
+    def test_unknown_job_and_routes(self):
+        self.assertNativeError(*self.job("job_nope"), want_status=404, contains="job not found")
+        status, body = request(self.base + "/sdcpp/v1/jobs/job_nope/cancel", {})
+        self.assertNativeError(status, body, 404, "job not found")
+        self.assertNativeError(*request(self.base + "/sdcpp/v1/vid_gen", {"prompt": "x"}), want_status=404)
+        self.assertNativeError(*request(self.base + "/sdcpp/v1/upscale", {"image": "x"}), want_status=404)
+        self.assertNativeError(*request(self.base + "/sdcpp/v1/nothing"), want_status=404)
+
+    def test_eviction(self):
+        srv, base = start_adapter(self.up.url, keep_finished=2)
+        try:
+            ids = []
+            for i in range(3):
+                jid = request(base + "/sdcpp/v1/img_gen", {"prompt": "p%d" % i})[1]["id"]
+                self.wait(jid, base)
+                ids.append(jid)
+            # only the newest two finished jobs are kept; the evicted one is 410 Gone
+            self.assertNativeError(*self.job(ids[0], base), want_status=410, contains="expired")
+            self.assertEqual(self.job(ids[1], base)[0], 200)
+            self.assertEqual(self.job(ids[2], base)[0], 200)
+            # and finished jobs expire after the TTL
+            srv.adapter.job_ttl = 0.0
+            self.assertNativeError(*self.job(ids[2], base), want_status=410)
+            self.assertEqual(srv.adapter.jobs, {})
+            self.assertNativeError(*self.job("job_never", base), want_status=404)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_decode_image_field(self):
+        self.assertEqual(q.decode_image_field(b64(FAKE_PNG), "x"), FAKE_PNG)
+        self.assertEqual(q.decode_image_field("data:image/png;base64," + b64(FAKE_PNG), "x"), FAKE_PNG)
+        wrapped = "\n".join(b64(FAKE_PNG)[i:i + 76] for i in range(0, len(b64(FAKE_PNG)), 76))
+        self.assertEqual(q.decode_image_field(wrapped, "x"), FAKE_PNG)
+        self.assertEqual(q.decode_image_field(b64(FAKE_PNG).rstrip("="), "x"), FAKE_PNG)
+        for bad in ("", None, 5, "data:image/png,rawtext", "@@@@"):
+            with self.assertRaises(q.ApiError):
+                q.decode_image_field(bad, "x")
 
 
 if __name__ == "__main__":
