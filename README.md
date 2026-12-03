@@ -1,7 +1,7 @@
 # qwen-image-openai
 
 A small adapter that puts the lab's OpenAI-compatible image API (Schneewolf image API v1, see
-`Juno/specs/image-api.md`) in front of the existing Gradio Qwen-Image 2.1 app. It's a single file,
+[SPEC.md](SPEC.md)) in front of the existing Gradio Qwen-Image 2.1 app. It's a single file,
 `qwen_image_openai.py`, and uses only the Python 3.10+ standard library. There's nothing to pip install.
 
 ```
