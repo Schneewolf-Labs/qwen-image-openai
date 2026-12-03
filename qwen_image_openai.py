@@ -922,7 +922,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.adapter
 
     def log_message(self, fmt, *args):
-        log.info("%s %s", self.address_string(), fmt % args)
+        # Firn polls a job every half second; those GETs would bury everything else at INFO.
+        polling = getattr(self, "command", None) == "GET" and str(getattr(self, "path", "")).startswith("/sdcpp/v1/jobs/")
+        (log.debug if polling else log.info)("%s %s", self.address_string(), fmt % args)
 
     def _send(self, status, obj):
         body = json.dumps(obj).encode("utf-8")
