@@ -1,0 +1,47 @@
+# systemd --user unit: Qwen-Image 2.1 in-process (--engine local), OpenAI + sd.cpp APIs and the
+# web UI on one port. Replaces qwen-image-openai.service (the adapter in front of the Gradio app);
+# both use port 19182, so they conflict.
+#
+# Layout assumed (adjust the paths below if yours differs):
+#   %h/qwen-image-openai/{qwen_image_openai.py,qwen_engine.py,qwen_ui.html}
+#   %h/qwen-image-openai/.venv      python venv with torch (CUDA), diffusers>=0.41, optimum-quanto, ...
+#   %h/models/Qwen-Image-2.1        the model, diffusers layout
+#
+# Install: cp deploy/qwen-image.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#          systemctl --user disable --now qwen-image-openai   # the old adapter, if present
+#          systemctl --user enable --now qwen-image
+# Survive logout: sudo loginctl enable-linger $USER
+[Unit]
+Description=Qwen-Image 2.1 (in-process engine): OpenAI image API, sd.cpp job API and web UI
+After=network-online.target
+Wants=network-online.target
+Conflicts=qwen-image-openai.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/qwen-image-openai
+ExecStart=%h/qwen-image-openai/.venv/bin/python %h/qwen-image-openai/qwen_image_openai.py --engine local --weights int8 --host 0.0.0.0 --port 19182 --model-id qwen-image-2.1
+# One 24 GB card, both halves 8-bit on it (~17 GB): transformer int8 (--weights int8) and the text
+# encoder int8 with its vision tower left bf16. The encoder steps out to system RAM while the VAE
+# decodes. PCI_BUS_ID makes CUDA's device numbering match nvidia-smi's.
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=CUDA_VISIBLE_DEVICES=1
+Environment=QWEN_IMAGE_DIR=%h/models/Qwen-Image-2.1
+Environment=QWEN_DIT_DEVICE=cuda
+Environment=QWEN_TE_DEVICE=cuda
+Environment=QWEN_TE_WEIGHTS=int8
+# 1 = tiled VAE decode (less memory, faint seams); 0 = one-piece decode if the card has room.
+Environment=QWEN_VAE_TILING=1
+Environment=QWEN_OUTPUT_DIR=%h/qwen-image-openai/outputs
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+# The weights are local: never reach out to the Hugging Face Hub.
+Environment=HF_HUB_OFFLINE=1
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=10
+# Loading ~33 GB from disk and quantizing takes a few minutes, but the port is up within seconds
+# (Type=simple); /health reports "loading" until the model is ready.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

@@ -11,7 +11,9 @@ Rule for both sides: **ignore unknown fields.** That's how the extensions stay c
 ## Endpoints
 
 ### `GET /health`
-`200 {"ok": true}` when the server can take a request. Anything else counts as down.
+`200 {"ok": true}` when the server can take a request. Anything else counts as down. A server may add
+fields; one that loads its model in-process reports e.g. `model_loaded`, `loading` and `queue_length`,
+and answers 503 while the model is loading.
 
 ### `GET /v1/models`
 ```json
@@ -59,4 +61,6 @@ OpenAI shape with a real HTTP status: `{"error": {"message": "...", "type": "inv
 ## Operational
 - Requests are **synchronous**. Clients allow at least 300 s. A server may handle one request at a
   time and queue the rest.
+- A client that disconnects does not cancel its request: the server may finish it anyway (and keep
+  the result somewhere the client can find it, as the qwen-image local engine's gallery does).
 - Auth: an optional `Authorization: Bearer`. LAN servers may ignore it.

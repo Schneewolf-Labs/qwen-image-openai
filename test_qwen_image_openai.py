@@ -1,11 +1,22 @@
-"""Tests for qwen_image_openai against a fake Gradio 6 upstream. Run: python3 -m unittest -v"""
+"""Tests for qwen_image_openai. Run: python3 -m unittest -v
+
+Upstream mode runs against a fake Gradio 6 app (stdlib only). Local-engine mode runs the real
+qwen_engine load()/run() around a fake pipeline on the CPU (needs torch and Pillow; skipped
+without them). No test touches a GPU or loads model weights.
+"""
 
 import base64
 import email.parser
 import email.policy
+import io
 import json
 import logging
+import os
+import shutil
 import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -17,6 +28,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import qwen_image_openai as q
 
 q.log.setLevel(logging.CRITICAL)  # expected 4xx/5xx paths would otherwise spam the output
+
+try:
+    import torch
+    from PIL import Image
+
+    import qwen_engine as qe
+
+    qe.log.setLevel(logging.CRITICAL)
+    HAVE_ENGINE = True
+except ImportError:  # upstream-mode tests still run on a bare stdlib Python
+    HAVE_ENGINE = False
+try:
+    import optimum.quanto  # noqa: F401
+
+    HAVE_QUANTO = True
+except ImportError:
+    HAVE_QUANTO = False
 
 # Fake "WebP": correct RIFF/WEBP magic, then every byte value plus CR/LF runs so multipart and
 # base64 round-trips are exercised with awkward binary content.
@@ -588,7 +616,7 @@ def firn_capabilities(v):
     return out
 
 
-# Top-level keys of a real sd-server's capabilities (GET 192.168.8.217:1234, 2026-12-03).
+# Top-level keys of a real sd-server's /sdcpp/v1/capabilities (checked 2026-12-03).
 REAL_SDSERVER_KEYS = {
     "current_mode", "defaults", "defaults_by_mode", "features", "features_by_mode", "limits",
     "loras", "model", "output_formats", "output_formats_by_mode", "samplers", "schedulers",
@@ -889,6 +917,606 @@ class NativeTests(unittest.TestCase):
         for bad in ("", None, 5, "data:image/png,rawtext", "@@@@"):
             with self.assertRaises(q.ApiError):
                 q.decode_image_field(bad, "x")
+
+
+
+
+# --------------------------------------------------------------------------- upstream mode: unchanged
+
+
+class UpstreamModeUnchanged(unittest.TestCase):
+    def test_no_web_ui_in_upstream_mode(self):
+        up = FakeGradio()
+        srv, base = start_adapter(up.url)
+        try:
+            for path in ("/", "/api/gallery", "/gallery/20260101-000000-0123abcd.png"):
+                status, body = request(base + path)
+                self.assertEqual(status, 404, path)
+                self.assertEqual(body["error"]["type"], "invalid_request_error")
+            status, body = request(base + "/health")
+            self.assertEqual(set(body), {"ok", "model", "busy", "native_jobs_pending"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            up.close()
+
+    def test_adapter_imports_with_stdlib_only(self):
+        # Upstream mode must run on a bare Python: block the heavy modules outright.
+        here = os.path.dirname(os.path.abspath(__file__))
+        code = (
+            "import sys; sys.path.insert(0, %r)\n"
+            "for m in ('torch', 'PIL', 'numpy', 'diffusers', 'transformers', 'qwen_engine'): sys.modules[m] = None\n"
+            "import qwen_image_openai as q\n"
+            "q.Adapter('http://127.0.0.1:9')\n"
+            "print('ok')\n" % here)
+        out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "ok")
+
+
+# --------------------------------------------------------------------------- local engine: fake pipeline
+
+
+if HAVE_ENGINE:
+    class FakeTextEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = torch.nn.Linear(8, 8)  # the vision tower int8 mode leaves alone
+            self.lm = torch.nn.Linear(8, 8)
+
+    class FakeVAE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Linear(4, 4)
+            self.tiling = self.slicing = False
+            self.decodes = 0
+
+        def enable_tiling(self):
+            self.tiling = True
+
+        def enable_slicing(self):
+            self.slicing = True
+
+        def decode(self, latents):
+            self.decodes += 1
+            return latents
+
+
+class FakePipeline:
+    """Stands in for diffusers.QwenImage21Pipeline: same attributes load() touches, same call shape.
+
+    Prompts drive failures: FAIL -> RuntimeError("boom"), EMPTYFAIL -> RuntimeError() with no
+    message, OOM -> torch.cuda.OutOfMemoryError. Class-level knobs (reset per test): gate (an Event
+    the first step waits on), load_gate, load_error, step_delay.
+    """
+
+    gate = None
+    load_gate = None
+    load_error = None
+    step_delay = 0.0
+    calls = []
+    active = 0
+    max_active = 0
+    started = None
+    lock = threading.Lock()
+
+    @classmethod
+    def reset(cls):
+        cls.gate = cls.load_gate = cls.load_error = None
+        cls.step_delay = 0.0
+        cls.calls = []
+        cls.active = cls.max_active = 0
+        cls.started = threading.Event()
+
+    @classmethod
+    def from_pretrained(cls, path, torch_dtype=None):
+        if cls.load_gate is not None:
+            cls.load_gate.wait(30)
+        if cls.load_error is not None:
+            raise cls.load_error
+        return cls(path, torch_dtype)
+
+    def __init__(self, path, dtype):
+        self.path, self.dtype = path, dtype
+        self.text_encoder = FakeTextEncoder()
+        self.transformer = torch.nn.Sequential(torch.nn.Linear(8, 8))
+        self.vae = FakeVAE()
+        self.encodes = []
+
+    def _get_qwen_prompt_embeds(self, prompt=None, image=None, device=None):
+        self.encodes.append((prompt, None if image is None else len(image), str(device)))
+        return torch.zeros(1, 4, 8), torch.ones(1, 4, dtype=torch.long), torch.zeros(1)
+
+    def __call__(self, prompt, num_inference_steps, generator, image=None, width=None, height=None,
+                 output_resolution=None, callback_on_step_end=None):
+        cls = type(self)
+        with cls.lock:
+            cls.active += 1
+            cls.max_active = max(cls.max_active, cls.active)
+        try:
+            seed = generator.initial_seed()
+            cls.calls.append({"prompt": prompt, "steps": num_inference_steps, "seed": seed, "width": width,
+                              "height": height, "images": None if image is None else [im.size for im in image],
+                              "output_resolution": output_resolution,
+                              "execution_device": str(self._execution_device)})
+            cls.started.set()
+            embeds, mask, _ = self._get_qwen_prompt_embeds(prompt, image)  # the wrapped encoder
+            assert embeds.dtype == torch.bfloat16
+            if "EMPTYFAIL" in prompt:
+                raise RuntimeError()
+            if "FAIL" in prompt:
+                raise RuntimeError("boom")
+            if "OOM" in prompt:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 GiB")
+            for i in range(num_inference_steps):
+                if i == 0 and cls.gate is not None:
+                    cls.gate.wait(30)
+                time.sleep(cls.step_delay)
+                if callback_on_step_end is not None:
+                    callback_on_step_end(self, i, 1000 - i, {"latents": embeds})
+            self.vae.decode(embeds)
+            if image:
+                w, h = output_resolution, output_resolution
+            else:
+                w, h = width, height
+            color = (seed % 256, (seed >> 8) % 256, (seed >> 16) % 256)
+            return type("Out", (), {"images": [Image.new("RGB", (w, h), color)]})()
+        finally:
+            with cls.lock:
+                cls.active -= 1
+
+
+def png_bytes(size=(64, 48), color=(10, 200, 30)):
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def fake_cfg(weights="bf16"):
+    return qe.EngineConfig(model_dir="/nonexistent/Qwen-Image-fake", dit_device="cpu", te_device="cpu",
+                           te_weights="bf16", weights=weights, vae_tiling=True,
+                           cpu_threads=torch.get_num_threads())
+
+
+def start_local(outdir, weights="bf16", **kw):
+    engine = qe.Engine(fake_cfg(weights), pipeline_cls=FakePipeline).start()
+    adapter = q.LocalAdapter(engine, qe.Gallery(outdir), model_id="qwen-image-2.1", timeout=30, **kw)
+    srv = q.Server(("127.0.0.1", 0), adapter)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, "http://127.0.0.1:%d" % srv.server_address[1]
+
+
+def raw_get(url):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=30) as r:
+            return r.status, r.headers.get("Content-Type"), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type"), e.read()
+
+
+@unittest.skipUnless(HAVE_ENGINE, "local engine tests need torch and Pillow")
+class EngineUnitTests(unittest.TestCase):
+    def setUp(self):
+        FakePipeline.reset()
+
+    def test_config_from_env(self):
+        cfg = qe.EngineConfig.from_env("int8", env={
+            "QWEN_IMAGE_DIR": "/models/Qwen-Image-2.1", "QWEN_DIT_DEVICE": "cuda", "QWEN_TE_DEVICE": "cuda",
+            "QWEN_TE_WEIGHTS": "int8", "QWEN_VAE_TILING": "0", "QWEN_CPU_THREADS": "6"})
+        self.assertEqual((cfg.model_dir, cfg.dit_device, cfg.te_device, cfg.te_weights, cfg.weights,
+                          cfg.vae_tiling, cfg.cpu_threads),
+                         ("/models/Qwen-Image-2.1", "cuda", "cuda", "int8", "int8", False, 6))
+        self.assertEqual(cfg.describe(), "transformer int8 on cuda, text encoder on cuda (int8)")
+        d = qe.EngineConfig.from_env("bf16", env={})
+        self.assertEqual((d.dit_device, d.te_device, d.te_weights, d.vae_tiling), ("cuda", "cpu", "bf16", True))
+        self.assertEqual(d.te_dtype, torch.float32)  # CPU text encoder runs in float32
+        with self.assertRaises(ValueError):
+            qe.EngineConfig(weights="int4")
+
+    def test_size_for_matches_app(self):
+        self.assertEqual(qe.size_for("1:1", 1024), (1024, 1024))
+        self.assertEqual(qe.size_for("16:9", 1344), (1344, 736))
+        self.assertEqual(qe.size_for("9:16", 2048), (1152, 2048))
+        self.assertEqual(qe.size_for("4:3", 768), (768, 576))
+
+    def test_load_is_the_ported_one(self):
+        engine = qe.Engine(fake_cfg(), pipeline_cls=FakePipeline).start()
+        engine.wait_ready(10)
+        pipe = engine.pipe
+        self.assertEqual(pipe.dtype, torch.bfloat16)
+        self.assertEqual(pipe.text_encoder.lm.weight.dtype, torch.float32)  # CPU text encoder: fp32
+        self.assertTrue(pipe.vae.tiling and pipe.vae.slicing)
+        self.assertEqual(pipe.vae.decode.__name__, "decode_with_room")  # TE and DiT share a device
+        self.assertEqual(str(pipe._execution_device), "cpu")
+        self.assertEqual(pipe._get_qwen_prompt_embeds.__name__, "encode_on_cpu")
+        img, info = engine.generate("a fox", None, "3:2", 1024, 9, 1234)
+        self.assertEqual(img.size, (1024, 672))
+        self.assertEqual((info["seed"], info["steps"], info["width"], info["height"]), (1234, 9, 1024, 672))
+        self.assertTrue(info["text"].startswith("seed 1234 · 1024x672 · 9 steps · "))
+        self.assertEqual(pipe.encodes[-1], ("a fox", None, "cpu"))
+        self.assertEqual(pipe.vae.decodes, 1)
+
+    def test_no_tiling_when_disabled(self):
+        cfg = fake_cfg()
+        cfg.vae_tiling = False
+        engine = qe.Engine(cfg, pipeline_cls=FakePipeline).start()
+        engine.wait_ready(10)
+        self.assertFalse(engine.pipe.vae.tiling or engine.pipe.vae.slicing)
+
+    @unittest.skipUnless(HAVE_QUANTO, "needs optimum-quanto")
+    def test_int8_transformer_quantized(self):
+        engine = qe.Engine(fake_cfg("int8"), pipeline_cls=FakePipeline).start()
+        engine.wait_ready(10)
+        self.assertIn("QLinear", type(engine.pipe.transformer[0]).__name__)
+        img, _ = engine.generate("q", None, "1:1", 768, 8, 1)
+        self.assertEqual(img.size, (768, 768))
+
+    def test_random_seed_like_app(self):
+        engine = qe.Engine(fake_cfg(), pipeline_cls=FakePipeline).start()
+        _, info = engine.generate("x", None, "1:1", 768, 8, -1)
+        self.assertGreaterEqual(info["seed"], 0)
+        self.assertLess(info["seed"], 2**31)
+
+    def test_describe_never_empty(self):
+        self.assertEqual(qe.describe(RuntimeError()), "RuntimeError")
+        self.assertEqual(qe.describe(ValueError("bad")), "ValueError: bad")
+
+    def test_gallery_rejects_traversal(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        g = qe.Gallery(d)
+        for bad in ("../x.png", "x.json", "20260101-000000-0123abcd.json", "", "/etc/passwd"):
+            self.assertIsNone(g.path_for(bad), bad)
+
+
+@unittest.skipUnless(HAVE_ENGINE, "local engine tests need torch and Pillow")
+class LocalEngineTests(unittest.TestCase):
+    def setUp(self):
+        FakePipeline.reset()
+        self.dir = tempfile.mkdtemp(prefix="qwen-gallery-")
+        self.srv, self.base = start_local(self.dir)
+        self.wait_loaded()
+
+    def tearDown(self):
+        if FakePipeline.gate is not None:
+            FakePipeline.gate.set()
+        self.srv.shutdown()
+        self.srv.server_close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def wait_loaded(self, base=None):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            status, body = request((base or self.base) + "/health")
+            if status == 200:
+                return body
+            time.sleep(0.02)
+        self.fail("model never loaded")
+
+    def wait_job(self, jid, timeout=20, base=None):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status, body = request((base or self.base) + "/sdcpp/v1/jobs/" + jid)
+            self.assertEqual(status, 200, body)
+            if body["status"] in ("completed", "failed", "cancelled"):
+                return body
+            time.sleep(0.02)
+        self.fail("job %s did not finish" % jid)
+
+    def wait_status(self, jid, want, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            body = request(self.base + "/sdcpp/v1/jobs/" + jid)[1]
+            if body["status"] == want:
+                return body
+            time.sleep(0.01)
+        self.fail("job %s never became %s" % (jid, want))
+
+    def gallery(self, base=None, query=""):
+        status, body = request((base or self.base) + "/api/gallery" + query)
+        self.assertEqual(status, 200, body)
+        return body
+
+    def edit(self, fields, files):
+        body, headers = multipart(fields, files)
+        return request(self.base + "/v1/images/edits", body, headers)
+
+    # ---- health
+
+    def test_health(self):
+        status, body = request(self.base + "/health")
+        self.assertEqual(status, 200, body)
+        self.assertIs(body["ok"], True)
+        self.assertIs(body["model_loaded"], True)
+        self.assertIs(body["loading"], False)
+        self.assertIsNone(body["load_error"])
+        self.assertEqual((body["engine"], body["queue_length"], body["busy"]), ("local", 0, False))
+
+    def test_health_while_loading_then_queued_job_runs(self):
+        FakePipeline.load_gate = threading.Event()
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        srv, base = start_local(d)
+        try:
+            status, body = request(base + "/health")
+            self.assertEqual(status, 503)
+            self.assertEqual((body["ok"], body["model_loaded"], body["loading"]), (False, False, True))
+            self.assertEqual(body["error"], "model is loading")
+            jid = request(base + "/sdcpp/v1/img_gen", {"prompt": "early bird"})[1]["id"]
+            time.sleep(0.1)
+            body = request(base + "/sdcpp/v1/jobs/" + jid)[1]
+            self.assertEqual((body["status"], body["model_loaded"]), ("generating", False))
+            FakePipeline.load_gate.set()
+            self.assertEqual(self.wait_job(jid, base=base)["status"], "completed")
+        finally:
+            FakePipeline.load_gate.set()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_load_failure_is_reported(self):
+        FakePipeline.load_error = FileNotFoundError("no model_index.json in /nonexistent")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        srv, base = start_local(d)
+        try:
+            deadline = time.monotonic() + 10
+            while request(base + "/health")[1].get("loading") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            status, body = request(base + "/health")
+            self.assertEqual(status, 503)
+            self.assertEqual(body["load_error"], "FileNotFoundError: no model_index.json in /nonexistent")
+            status, body = request(base + "/v1/images/generations", {"prompt": "x"})
+            self.assertEqual(status, 503, body)
+            self.assertIn("model failed to load: FileNotFoundError", body["error"]["message"])
+            jid = request(base + "/sdcpp/v1/img_gen", {"prompt": "x"})[1]["id"]
+            done = self.wait_job(jid, base=base)
+            self.assertEqual(done["error"]["code"], "model_unavailable")
+            self.assertIn("FileNotFoundError", done["error"]["message"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # ---- OpenAI API through the queue
+
+    def test_generate(self):
+        status, body = request(self.base + "/v1/images/generations",
+                               {"prompt": "a wolf", "size": "1344x768", "seed": 42, "steps": 12})
+        self.assertEqual(status, 200, body)
+        png = base64.b64decode(body["data"][0]["b64_json"])
+        self.assertEqual(q.sniff_format(png), "png")
+        self.assertEqual(Image.open(io.BytesIO(png)).size, (1344, 736))
+        self.assertEqual(body["output_format"], "png")
+        self.assertEqual(body["size"], "1344x736")
+        sw = body["schneewolf"]
+        self.assertEqual((sw["seed"], sw["steps"], sw["size"]), (42, 12, "1344x736"))
+        self.assertTrue(sw["job_id"].startswith("job_"))
+        call = FakePipeline.calls[-1]
+        self.assertEqual((call["width"], call["height"], call["steps"], call["seed"], call["images"]),
+                         (1344, 736, 12, 42, None))
+        items = self.gallery()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual((items[0]["prompt"], items[0]["source"], items[0]["mode"], items[0]["ratio"]),
+                         ("a wolf", "openai", "generate", "16:9"))
+        self.assertEqual(items[0]["id"], sw["gallery_id"])
+        # the finished job stays pollable, without a second copy of the picture in memory
+        job = request(self.base + "/sdcpp/v1/jobs/" + sw["job_id"])[1]
+        self.assertEqual(job["status"], "completed")
+        self.assertNotIn("b64_json", job["result"]["images"][0])
+        self.assertEqual(job["result"]["images"][0]["gallery_id"], sw["gallery_id"])
+
+    def test_generate_defaults_formats_and_n(self):
+        status, body = request(self.base + "/v1/images/generations", {"prompt": "x"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual((FakePipeline.calls[-1]["steps"], FakePipeline.calls[-1]["width"]), (30, 1024))
+        status, body = request(self.base + "/v1/images/generations",
+                               {"prompt": "two", "n": 2, "seed": 10, "output_format": "webp"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["output_format"], "webp")
+        self.assertEqual([q.sniff_format(base64.b64decode(d["b64_json"])) for d in body["data"]], ["webp"] * 2)
+        self.assertEqual(body["schneewolf"]["seeds"], [10, 11])
+        status, body = request(self.base + "/v1/images/generations", {"prompt": "j", "output_format": "jpeg"})
+        self.assertEqual(q.sniff_format(base64.b64decode(body["data"][0]["b64_json"])), "jpeg")
+        status, body = request(self.base + "/v1/images/generations", {"prompt": "x", "n": 9})
+        self.assertEqual(status, 400)
+
+    def test_edit(self):
+        a, b = png_bytes((64, 48)), png_bytes((30, 60), (200, 0, 0))
+        status, body = self.edit({"prompt": "combine them", "size": "1536x1536", "seed": "5", "steps": "9"},
+                                 [("image[]", "a.png", a), ("image[]", "b.png", b)])
+        self.assertEqual(status, 200, body)
+        call = FakePipeline.calls[-1]
+        self.assertEqual((call["images"], call["output_resolution"], call["steps"], call["seed"]),
+                         ([(64, 48), (30, 60)], 1536, 9, 5))
+        self.assertIsNone(call["width"])
+        out = Image.open(io.BytesIO(base64.b64decode(body["data"][0]["b64_json"])))
+        self.assertEqual(out.size, (1536, 1536))
+        item = self.gallery()["items"][0]
+        self.assertEqual((item["mode"], item["inputs"], item["long_side"]), ("edit", 2, 1536))
+
+    def test_edit_rejects_unreadable_image(self):
+        status, body = self.edit({"prompt": "x"}, [("image", "a.png", b"definitely not a picture")])
+        self.assertEqual(status, 400, body)
+        self.assertIn("image 0 is not a readable picture", body["error"]["message"])
+        self.assertEqual(FakePipeline.calls, [])
+
+    # ---- errors: real messages, never null
+
+    def test_errors_carry_real_messages(self):
+        status, body = request(self.base + "/v1/images/generations", {"prompt": "please FAIL"})
+        self.assertEqual(status, 500, body)
+        self.assertEqual(body["error"]["message"], "RuntimeError: boom")
+        status, body = request(self.base + "/v1/images/generations", {"prompt": "EMPTYFAIL"})
+        self.assertEqual(status, 500, body)
+        self.assertEqual(body["error"]["message"], "RuntimeError")  # no message: still the type
+        status, body = request(self.base + "/v1/images/generations", {"prompt": "OOM", "size": "2048x2048"})
+        self.assertEqual(status, 500, body)
+        msg = body["error"]["message"]
+        self.assertIn("CUDA out of memory generating 1:1 at 2048 px", msg)
+        self.assertIn("cache was freed", msg)
+        self.assertIn("OutOfMemoryError", msg)
+        for prompt, code in (("FAIL", "generation_failed"), ("EMPTYFAIL", "generation_failed"),
+                             ("OOM", "out_of_memory")):
+            jid = request(self.base + "/sdcpp/v1/img_gen", {"prompt": prompt})[1]["id"]
+            done = self.wait_job(jid)
+            self.assertEqual(done["status"], "failed")
+            self.assertEqual(done["error"]["code"], code)
+            self.assertIsInstance(done["error"]["message"], str)
+            self.assertTrue(done["error"]["message"])
+        # and the worker is still alive
+        self.assertEqual(request(self.base + "/v1/images/generations", {"prompt": "fine"})[0], 200)
+
+    # ---- the job API (what the web UI uses)
+
+    def test_job_api_edit_roundtrip_like_the_ui(self):
+        refs = ["data:image/png;base64," + b64(png_bytes((40, 40))), b64(png_bytes((50, 20)))]
+        status, sub = request(self.base + "/sdcpp/v1/img_gen", {
+            "prompt": "hat from picture 2 on picture 1", "width": 1280, "height": 1280, "seed": 77,
+            "sample_params": {"sample_steps": 10}, "ref_images": refs, "client": "web-ui",
+            "output_format": "png"})
+        self.assertEqual(status, 202, sub)
+        done = self.wait_job(sub["id"])
+        self.assertEqual(done["status"], "completed", done)
+        self.assertEqual((done["mode"], done["step"], done["total_steps"], done["progress"]), ("edit", 10, 10, 1.0))
+        self.assertEqual(done["prompt"], "hat from picture 2 on picture 1")
+        res = done["result"]
+        self.assertEqual((res["seed"], res["steps"], res["size"], res["mode"]), (77, 10, "1280x1280", "edit"))
+        self.assertEqual(q.sniff_format(base64.b64decode(res["images"][0]["b64_json"])), "png")
+        # ?b64=0: no inline picture, a gallery URL instead
+        slim = request(self.base + "/sdcpp/v1/jobs/%s?b64=0" % sub["id"])[1]
+        self.assertNotIn("b64_json", slim["result"]["images"][0])
+        url = slim["result"]["images"][0]["url"]
+        status, ctype, data = raw_get(self.base + url)
+        self.assertEqual((status, ctype, q.sniff_format(data)), (200, "image/png", "png"))
+        status, ctype, data = raw_get(self.base + slim["result"]["images"][0]["thumb"])
+        self.assertEqual((status, ctype), (200, "image/jpeg"))
+        # the UI's fallback when a job has expired: look it up in the gallery by job id
+        found = self.gallery(query="?job=" + sub["id"])["items"]
+        self.assertEqual([i["source"] for i in found], ["web-ui"])
+        self.assertEqual(self.gallery(query="?job=job_nope")["items"], [])
+        caps = request(self.base + "/sdcpp/v1/capabilities")[1]
+        self.assertEqual(caps["output_formats"], ["png", "webp", "jpeg"])
+        self.assertEqual(caps["defaults_by_mode"]["img_gen"]["output_format"], "png")
+
+    def test_queue_one_at_a_time_positions_and_cancel(self):
+        FakePipeline.gate = threading.Event()
+        ids = [request(self.base + "/sdcpp/v1/img_gen", {"prompt": "p%d" % i})[1]["id"] for i in range(3)]
+        sync = {}
+        t = threading.Thread(target=lambda: sync.update(r=request(
+            self.base + "/v1/images/generations", {"prompt": "openai"})))
+        t.start()
+        first = self.wait_status(ids[0], "generating")
+        time.sleep(0.1)
+        self.assertEqual(first["queue_position"], 0)
+        self.assertEqual([request(self.base + "/sdcpp/v1/jobs/" + j)[1]["queue_position"] for j in ids[1:]], [1, 2])
+        health = request(self.base + "/health")[1]
+        self.assertEqual((health["queue_length"], health["busy"]), (3, True))  # 2 native + 1 OpenAI waiting
+        # cancel the middle one; the rest run in order
+        status, body = request(self.base + "/sdcpp/v1/jobs/%s/cancel" % ids[1], {})
+        self.assertEqual((status, body["status"]), (200, "cancelled"))
+        FakePipeline.gate.set()
+        t.join(20)
+        self.assertEqual(sync["r"][0], 200)
+        for jid, want in zip(ids, ("completed", "cancelled", "completed")):
+            self.assertEqual(self.wait_job(jid)["status"], want)
+        self.assertEqual(FakePipeline.max_active, 1)
+        self.assertEqual([c["prompt"] for c in FakePipeline.calls], ["p0", "p2", "openai"])
+
+    def test_progress_reports_steps(self):
+        FakePipeline.step_delay = 0.03
+        jid = request(self.base + "/sdcpp/v1/img_gen", {"prompt": "slow", "sample_params": {"sample_steps": 20}})[1]["id"]
+        seen = set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            body = request(self.base + "/sdcpp/v1/jobs/" + jid)[1]
+            if body["status"] == "generating":
+                seen.add(body["step"])
+                self.assertEqual(body["total_steps"], 20)
+                self.assertGreaterEqual(body["elapsed_s"], 0)
+            if body["status"] == "completed":
+                break
+            time.sleep(0.02)
+        self.assertTrue(any(0 < s < 20 for s in seen), seen)
+
+    # ---- a client going away does not cancel its job
+
+    def test_client_disconnect_does_not_cancel(self):
+        FakePipeline.gate = threading.Event()
+        body = json.dumps({"prompt": "walk away", "seed": 3}).encode()
+        port = self.srv.server_address[1]
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(b"POST /v1/images/generations HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
+        self.assertTrue(FakePipeline.started.wait(10))
+        s.close()  # the phone locks / curl is killed mid-generation
+        time.sleep(0.2)
+        FakePipeline.gate.set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not self.gallery()["items"]:
+            time.sleep(0.05)
+        items = self.gallery()["items"]
+        self.assertEqual([(i["prompt"], i["seed"]) for i in items], [("walk away", 3)])
+        self.assertEqual(request(self.base + "/health")[1]["busy"], False)
+        # and the server is fine afterwards
+        self.assertEqual(request(self.base + "/v1/images/generations", {"prompt": "next"})[0], 200)
+
+    def test_disconnect_while_queued(self):
+        FakePipeline.gate = threading.Event()
+        first = request(self.base + "/sdcpp/v1/img_gen", {"prompt": "blocker"})[1]["id"]
+        self.wait_status(first, "generating")
+        body = json.dumps({"prompt": "queued then abandoned"}).encode()
+        s = socket.create_connection(("127.0.0.1", self.srv.server_address[1]))
+        s.sendall(b"POST /v1/images/generations HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
+        deadline = time.monotonic() + 5
+        while request(self.base + "/health")[1]["queue_length"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        s.close()
+        FakePipeline.gate.set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and len(self.gallery()["items"]) < 2:
+            time.sleep(0.05)
+        self.assertEqual([i["prompt"] for i in self.gallery()["items"]], ["queued then abandoned", "blocker"])
+
+    # ---- web UI and gallery
+
+    def test_ui_served(self):
+        status, ctype, data = raw_get(self.base + "/")
+        self.assertEqual((status, ctype), (200, "text/html; charset=utf-8"))
+        html = data.decode()
+        self.assertIn("/sdcpp/v1/img_gen", html)
+        self.assertIn("localStorage", html)
+        self.assertNotIn("://", html.replace("http://www.w3.org", ""))  # no CDN, nothing external
+        self.assertEqual(raw_get(self.base + "/gallery/..%2f..%2fetc%2fpasswd")[0], 404)
+        self.assertEqual(raw_get(self.base + "/gallery/20260101-000000-0123abcd.png")[0], 404)
+
+    def test_gallery_newest_first_paged_and_survives_restart(self):
+        for i in range(3):
+            self.assertEqual(request(self.base + "/v1/images/generations", {"prompt": "pic %d" % i})[0], 200)
+        g = self.gallery()
+        self.assertEqual([i["prompt"] for i in g["items"]], ["pic 2", "pic 1", "pic 0"])
+        self.assertEqual(g["total"], 3)
+        page = self.gallery(query="?limit=2&offset=2")
+        self.assertEqual(([i["prompt"] for i in page["items"]], page["total"]), (["pic 0"], 3))
+        before = g["items"]
+        # restart: a fresh server and engine on the same output directory
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.srv, self.base = start_local(self.dir)
+        self.wait_loaded()
+        after = self.gallery()["items"]
+        self.assertEqual(after, before)
+        status, ctype, data = raw_get(self.base + after[0]["image"])
+        self.assertEqual((status, q.sniff_format(data)), (200, "png"))
+        # new results go on top of the old ones
+        request(self.base + "/v1/images/generations", {"prompt": "after restart"})
+        self.assertEqual([i["prompt"] for i in self.gallery()["items"]][:2], ["after restart", "pic 2"])
+        # a half-written entry (no .png) is ignored rather than breaking the listing
+        with open(os.path.join(self.dir, "20990101-000000-deadbeef.json"), "w") as f:
+            json.dump({"id": "20990101-000000-deadbeef", "created": 1e12}, f)
+        with open(os.path.join(self.dir, "20990101-000000-badbadba.json"), "w") as f:
+            f.write("{truncated")
+        self.assertEqual(len(qe.Gallery(self.dir).items), 4)
 
 
 if __name__ == "__main__":

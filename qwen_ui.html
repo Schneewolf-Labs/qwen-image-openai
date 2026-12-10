@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111316">
+<meta name="color-scheme" content="dark">
+<title>Qwen-Image</title>
+<style>
+  :root {
+    --bg: #111316; --panel: #1a1d22; --panel2: #23272e; --line: #30353e; --text: #e8eaed;
+    --dim: #9aa1ab; --accent: #7aa2ff; --accent-ink: #0b1020; --ok: #5fd38d; --bad: #ff7b72; --warn: #e3b341;
+    --r: 14px; --nav: 64px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { padding-bottom: calc(var(--nav) + env(safe-area-inset-bottom) + 12px); }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px;
+    padding: calc(env(safe-area-inset-top) + 10px) 16px 10px; background: rgba(17,19,22,.92);
+    backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; flex: 1; }
+  .pill { font-size: 13px; padding: 4px 10px; border-radius: 99px; background: var(--panel2); color: var(--dim);
+    white-space: nowrap; }
+  .pill.ok { color: var(--ok); } .pill.bad { color: var(--bad); } .pill.warn { color: var(--warn); }
+  main { max-width: 680px; margin: 0 auto; padding: 12px 14px; }
+  section.tab { display: none; } section.tab.on { display: block; }
+  label.f { display: block; margin: 14px 0 6px; color: var(--dim); font-size: 14px; }
+  label.f output { float: right; color: var(--text); font-variant-numeric: tabular-nums; }
+  textarea, input[type=number] { width: 100%; background: var(--panel); color: var(--text);
+    border: 1px solid var(--line); border-radius: var(--r); padding: 12px; font: inherit; font-size: 16px; }
+  textarea { min-height: 110px; resize: vertical; }
+  textarea:focus, input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  input[type=range] { width: 100%; height: 36px; accent-color: var(--accent); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chips button { flex: 1 0 auto; min-width: 58px; }
+  button { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 12px; min-height: 44px; padding: 0 14px; cursor: pointer; }
+  button:active { transform: scale(.98); }
+  button.sel { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  button.primary { width: 100%; margin-top: 20px; min-height: 54px; background: var(--accent);
+    color: var(--accent-ink); border: 0; font-weight: 700; font-size: 17px; }
+  button.primary:disabled { opacity: .5; }
+  /* the submit button stays in thumb reach above the bottom nav */
+  section.tab > button.primary { position: sticky; bottom: calc(var(--nav) + env(safe-area-inset-bottom) + 10px);
+    z-index: 4; box-shadow: 0 6px 24px rgba(0,0,0,.55); }
+  button.small { min-height: 34px; padding: 0 10px; font-size: 14px; }
+  button.ghost { background: transparent; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; }
+  .seed { display: flex; gap: 8px; } .seed input { flex: 1; } .seed button { flex: 0 0 auto; }
+  /* edit inputs */
+  .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; margin-top: 8px; }
+  .pick { position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: var(--panel); }
+  .pick img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .pick .n { position: absolute; left: 4px; top: 4px; background: rgba(0,0,0,.65); border-radius: 6px;
+    font-size: 12px; padding: 1px 6px; }
+  .pick button { position: absolute; right: 3px; top: 3px; min-height: 28px; width: 28px; padding: 0;
+    border-radius: 50%; background: rgba(0,0,0,.7); border: 0; font-size: 16px; line-height: 1; }
+  .hint { color: var(--dim); font-size: 13px; margin: 6px 0 0; }
+  /* jobs */
+  #jobs:empty { display: none; }
+  #jobs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-bottom: 6px; }
+  .job { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 12px;
+    display: flex; gap: 12px; align-items: center; }
+  .job .body { flex: 1; min-width: 0; }
+  .job .p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+  .job .s { color: var(--dim); font-size: 13px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .job.failed .s { color: var(--bad); white-space: normal; word-break: break-word; }
+  .job img { flex: 0 0 auto; width: 64px; height: 64px; object-fit: cover; border-radius: 10px; cursor: pointer; }
+  .bar { height: 4px; background: var(--panel2); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .4s; }
+  .job.queued .bar i { width: 100% !important; background: linear-gradient(90deg, var(--panel2), var(--line), var(--panel2));
+    background-size: 200% 100%; animation: wait 1.6s linear infinite; }
+  @keyframes wait { from { background-position: 200% 0; } to { background-position: 0 0; } }
+  /* gallery */
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .grid img { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; border-radius: 6px;
+    background: var(--panel); cursor: pointer; }
+  .empty { color: var(--dim); text-align: center; padding: 30px 0; }
+  /* nav */
+  nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; display: flex; background: rgba(26,29,34,.96);
+    border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); backdrop-filter: blur(8px); }
+  nav button { flex: 1; border: 0; border-radius: 0; background: transparent; height: var(--nav); color: var(--dim);
+    font-size: 15px; }
+  nav button.on { color: var(--accent); font-weight: 600; }
+  nav .badge { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 4px; border-radius: 9px;
+    background: var(--accent); color: var(--accent-ink); font-size: 12px; line-height: 18px; }
+  nav .badge:empty { display: none; }
+  /* viewer */
+  #viewer { position: fixed; inset: 0; z-index: 20; background: #000; display: none; flex-direction: column; }
+  #viewer.on { display: flex; }
+  #viewer .img { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+    padding-top: env(safe-area-inset-top); }
+  #viewer .img img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  #viewer .meta { background: var(--panel); padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--line); max-height: 45vh; overflow: auto; }
+  #viewer .meta .p { font-size: 14px; white-space: pre-wrap; word-break: break-word; }
+  #viewer .meta .s { color: var(--dim); font-size: 13px; margin: 6px 0 10px; }
+  #viewer .acts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  #viewer .acts a, #viewer .acts button { display: flex; align-items: center; justify-content: center;
+    min-height: 46px; border-radius: 12px; background: var(--panel2); border: 1px solid var(--line);
+    color: var(--text); text-decoration: none; font-size: 15px; }
+  #viewer .acts .main { background: var(--accent); color: var(--accent-ink); border: 0; font-weight: 600; }
+  #toast { position: fixed; left: 50%; bottom: calc(var(--nav) + env(safe-area-inset-bottom) + 14px);
+    transform: translateX(-50%); z-index: 30; background: var(--panel2); border: 1px solid var(--line);
+    padding: 10px 16px; border-radius: 12px; font-size: 14px; display: none; max-width: 90vw; }
+  #toast.on { display: block; }
+  #toast.bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Qwen-Image</h1>
+  <span id="status" class="pill">…</span>
+</header>
+
+<main>
+  <div id="jobs"></div>
+
+  <section id="tab-gen" class="tab on">
+    <label class="f" for="g-prompt">Prompt</label>
+    <textarea id="g-prompt" placeholder="A red fox in fresh snow at dawn, soft light…"></textarea>
+    <label class="f">Aspect ratio</label>
+    <div class="chips" id="g-ratio"></div>
+    <label class="f" for="g-long">Long side <output id="g-long-v"></output></label>
+    <input id="g-long" type="range" min="768" max="2048" step="128" value="1024">
+    <label class="f" for="g-steps">Steps <output id="g-steps-v"></output></label>
+    <input id="g-steps" type="range" min="8" max="50" step="1" value="30">
+    <label class="f" for="g-seed">Seed (−1 = random)</label>
+    <div class="seed"><input id="g-seed" type="number" inputmode="numeric" value="-1">
+      <button class="small" data-random="g-seed" type="button">🎲 random</button></div>
+    <button class="primary" id="g-go" type="button">Generate</button>
+  </section>
+
+  <section id="tab-edit" class="tab">
+    <label class="f" for="e-prompt">Edit instruction</label>
+    <textarea id="e-prompt" placeholder="Make it night time; keep everything else the same."></textarea>
+    <label class="f">Images <span id="e-count"></span></label>
+    <div class="row">
+      <button type="button" id="e-cam">📷 Camera</button>
+      <button type="button" id="e-lib">🖼️ Photos</button>
+    </div>
+    <input id="e-cam-in" type="file" accept="image/*" capture="environment" hidden>
+    <input id="e-lib-in" type="file" accept="image/*" multiple hidden>
+    <div class="picks" id="e-picks"></div>
+    <p class="hint">Up to 10. Refer to them in order (“the dog in picture 1, the hat from picture 2”).
+      The result takes the shape of the last picture.</p>
+    <label class="f" for="e-long">Output size <output id="e-long-v"></output></label>
+    <input id="e-long" type="range" min="768" max="2048" step="128" value="1024">
+    <label class="f" for="e-steps">Steps <output id="e-steps-v"></output></label>
+    <input id="e-steps" type="range" min="8" max="50" step="1" value="30">
+    <label class="f" for="e-seed">Seed (−1 = random)</label>
+    <div class="seed"><input id="e-seed" type="number" inputmode="numeric" value="-1">
+      <button class="small" data-random="e-seed" type="button">🎲 random</button></div>
+    <button class="primary" id="e-go" type="button">Edit</button>
+  </section>
+
+  <section id="tab-gallery" class="tab">
+    <div class="grid" id="grid"></div>
+    <div class="empty" id="grid-empty" hidden>Nothing yet. Results land here.</div>
+    <button type="button" id="more" hidden style="width:100%;margin-top:12px">Load more</button>
+  </section>
+</main>
+
+<nav>
+  <button type="button" data-tab="gen" class="on">Generate</button>
+  <button type="button" data-tab="edit">Edit</button>
+  <button type="button" data-tab="gallery">Gallery<span class="badge" id="badge"></span></button>
+</nav>
+
+<div id="viewer" role="dialog" aria-modal="true">
+  <div class="img"><img id="v-img" alt=""></div>
+  <div class="meta">
+    <div class="p" id="v-prompt"></div>
+    <div class="s" id="v-info"></div>
+    <div class="acts">
+      <a id="v-dl" class="main" download>⬇ Download</a>
+      <button type="button" id="v-use">Use as edit input</button>
+      <button type="button" id="v-reuse">Reuse prompt</button>
+      <button type="button" id="v-close">Close</button>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const RATIOS = ["1:1", "4:3", "3:4", "3:2", "2:3", "16:9", "9:16"];
+const MAX_IMAGES = 10, MAX_SIDE = 2048, POLL_MS = 1500;
+const LS_JOBS = "qwen.jobs.v1", LS_FORM = "qwen.form.v1";
+
+// ------------------------------------------------------------------ small helpers
+function toast(msg, bad) {
+  const t = $("toast"); t.textContent = msg; t.className = "on" + (bad ? " bad" : "");
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.className = ""), bad ? 6000 : 2500);
+}
+function fmtTime(s) {
+  s = Math.max(0, Math.round(s)); const m = Math.floor(s / 60);
+  return m + ":" + String(s % 60).padStart(2, "0");
+}
+function load(key, dflt) { try { return JSON.parse(localStorage.getItem(key)) ?? dflt; } catch { return dflt; } }
+function save(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch {} }
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({ cache: "no-store" }, opts));
+  let body = null;
+  try { body = await r.json(); } catch {}
+  return { status: r.status, body };
+}
+function errText(body, status) {
+  const e = body && body.error;
+  if (typeof e === "string" && e) return e;
+  if (e && typeof e === "object" && e.message) return e.message;
+  return "HTTP " + status;
+}
+
+// ------------------------------------------------------------------ tabs & form state
+function showTab(name) {
+  document.querySelectorAll("section.tab").forEach((s) => s.classList.toggle("on", s.id === "tab-" + name));
+  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  if (name === "gallery") { $("badge").textContent = ""; refreshGallery(); }
+  window.scrollTo(0, 0);
+}
+document.querySelectorAll("nav button").forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
+
+const form = load(LS_FORM, {});
+let ratio = RATIOS.includes(form.ratio) ? form.ratio : "1:1";
+function drawRatios() {
+  const box = $("g-ratio"); box.textContent = "";
+  for (const r of RATIOS) {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = r;
+    b.className = r === ratio ? "sel" : "";
+    b.onclick = () => { ratio = r; persistForm(); drawRatios(); };
+    box.appendChild(b);
+  }
+}
+const FIELDS = ["g-prompt", "g-long", "g-steps", "g-seed", "e-prompt", "e-long", "e-steps", "e-seed"];
+for (const id of FIELDS) if (form[id] !== undefined) $(id).value = form[id];
+function persistForm() {
+  const f = { ratio }; for (const id of FIELDS) f[id] = $(id).value; save(LS_FORM, f);
+}
+function bindOut(id, suffix) {
+  const upd = () => ($(id + "-v").textContent = $(id).value + suffix);
+  $(id).addEventListener("input", upd); upd();
+}
+bindOut("g-long", " px"); bindOut("g-steps", ""); bindOut("e-long", " px"); bindOut("e-steps", "");
+for (const id of FIELDS) $(id).addEventListener("change", persistForm);
+for (const id of ["g-prompt", "e-prompt"]) $(id).addEventListener("input", persistForm);
+document.querySelectorAll("[data-random]").forEach((b) => (b.onclick = () => { $(b.dataset.random).value = -1; persistForm(); }));
+drawRatios();
+
+function seedOf(id) {
+  const v = parseInt($(id).value, 10);
+  return Number.isFinite(v) && v >= 0 ? v : -1;
+}
+
+// ------------------------------------------------------------------ edit inputs
+let picks = []; // {blob, url}
+function drawPicks() {
+  const box = $("e-picks"); box.textContent = "";
+  picks.forEach((p, i) => {
+    const d = document.createElement("div"); d.className = "pick";
+    const img = document.createElement("img"); img.src = p.url; img.alt = "input " + (i + 1);
+    const n = document.createElement("span"); n.className = "n"; n.textContent = i + 1;
+    const x = document.createElement("button"); x.type = "button"; x.textContent = "×"; x.ariaLabel = "remove";
+    x.onclick = () => { URL.revokeObjectURL(p.url); picks.splice(i, 1); drawPicks(); };
+    d.append(img, n, x); box.appendChild(d);
+  });
+  $("e-count").textContent = picks.length ? "(" + picks.length + "/" + MAX_IMAGES + ")" : "";
+}
+// Phones make 12+ MP photos: shrink to MAX_SIDE (the model works at ~1-2 MP anyway) and bake in
+// the EXIF rotation, so uploads stay small on mobile data.
+async function shrink(blob) {
+  let bmp;
+  try { bmp = await createImageBitmap(blob, { imageOrientation: "from-image" }); }
+  catch {
+    bmp = await new Promise((ok, bad) => {
+      const im = new Image(); im.onload = () => ok(im); im.onerror = () => bad(new Error("not an image"));
+      im.src = URL.createObjectURL(blob);
+    });
+  }
+  const w = bmp.width, h = bmp.height, k = Math.min(1, MAX_SIDE / Math.max(w, h));
+  if (k === 1 && /^image\/(png|jpeg|webp)$/.test(blob.type) && blob.size < 6e6) return blob;
+  const c = document.createElement("canvas");
+  c.width = Math.round(w * k); c.height = Math.round(h * k);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.92));
+}
+async function addImages(blobs) {
+  let added = 0;
+  for (const b of blobs) {
+    if (picks.length >= MAX_IMAGES) { toast("At most " + MAX_IMAGES + " images", true); break; }
+    try { const s = await shrink(b); picks.push({ blob: s, url: URL.createObjectURL(s) }); added++; }
+    catch (e) { toast("Could not read an image: " + e.message, true); }
+  }
+  drawPicks();
+  return added;
+}
+$("e-cam").onclick = () => $("e-cam-in").click();
+$("e-lib").onclick = () => $("e-lib-in").click();
+for (const id of ["e-cam-in", "e-lib-in"]) {
+  $(id).onchange = async (ev) => { await addImages([...ev.target.files]); ev.target.value = ""; };
+}
+function blobToDataURL(blob) {
+  return new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = bad; r.readAsDataURL(blob); });
+}
+
+// ------------------------------------------------------------------ submitting
+function post(path, payload, onProgress) {
+  // XHR rather than fetch: upload progress matters when ten photos go over mobile data.
+  return new Promise((ok) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", path);
+    x.setRequestHeader("Content-Type", "application/json");
+    if (onProgress) x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    x.onload = () => { let b = null; try { b = JSON.parse(x.responseText); } catch {} ok({ status: x.status, body: b }); };
+    x.onerror = () => ok({ status: 0, body: { error: "network error: is the server reachable?" } });
+    x.send(JSON.stringify(payload));
+  });
+}
+async function submit(kind) {
+  const btn = $(kind === "edit" ? "e-go" : "g-go");
+  const prompt = $(kind === "edit" ? "e-prompt" : "g-prompt").value.trim();
+  if (!prompt) { toast(kind === "edit" ? "Write an edit instruction" : "Write a prompt", true); return; }
+  if (kind === "edit" && !picks.length) { toast("Add at least one image", true); return; }
+  const payload = { prompt, client: "web-ui", output_format: "png" };
+  if (kind === "edit") {
+    const L = +$("e-long").value;
+    Object.assign(payload, { width: L, height: L, seed: seedOf("e-seed"),
+      sample_params: { sample_steps: +$("e-steps").value } });
+  } else {
+    const L = +$("g-long").value, [a, b] = ratio.split(":").map(Number);
+    const w = a >= b ? L : Math.round(L * a / b), h = a >= b ? Math.round(L * b / a) : L;
+    Object.assign(payload, { width: w, height: h, seed: seedOf("g-seed"),
+      sample_params: { sample_steps: +$("g-steps").value } });
+  }
+  btn.disabled = true; const label = btn.textContent;
+  try {
+    if (kind === "edit") {
+      btn.textContent = "Preparing images…";
+      payload.ref_images = await Promise.all(picks.map((p) => blobToDataURL(p.blob)));
+    }
+    btn.textContent = "Sending…";
+    const r = await post("/sdcpp/v1/img_gen", payload,
+      (f) => (btn.textContent = f < 1 ? "Uploading " + Math.round(f * 100) + "%" : "Sending…"));
+    if (r.status !== 202 || !r.body || !r.body.id) { toast(errText(r.body, r.status), true); return; }
+    addJob({ id: r.body.id, mode: kind, prompt, t: Date.now() });
+    health();
+    toast("Queued");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } finally { btn.disabled = false; btn.textContent = label; }
+}
+$("g-go").onclick = () => submit("generate");
+$("e-go").onclick = () => submit("edit");
+
+// ------------------------------------------------------------------ jobs: persisted, polled, resumed
+// localStorage holds the ids of jobs still running, so a reload or a phone waking the page picks
+// them up again. Finished ones become cards here and pictures in the gallery.
+let jobs = load(LS_JOBS, []).filter((j) => j && j.id);
+const view = new Map(); // id -> {state, el, polledAt, last}
+function persistJobs() { save(LS_JOBS, jobs); }
+function addJob(j) { jobs.push(j); persistJobs(); poll(); }
+function dropJob(id) { jobs = jobs.filter((j) => j.id !== id); persistJobs(); }
+
+function card(id) {
+  let v = view.get(id);
+  if (!v) {
+    const el = document.createElement("div"); el.className = "job";
+    el.innerHTML = '<div class="body"><div class="p"></div><div class="s"></div><div class="bar"><i></i></div></div>';
+    $("jobs").prepend(el);
+    v = { el, last: null, polledAt: 0 }; view.set(id, v);
+  }
+  return v;
+}
+function removeCard(id) { const v = view.get(id); if (v) { v.el.remove(); view.delete(id); } }
+
+function renderJob(j, v) {
+  const b = v.last, el = v.el;
+  el.querySelector(".p").textContent = (j.mode === "edit" ? "✏️ " : "🎨 ") + j.prompt;
+  const s = el.querySelector(".s"), bar = el.querySelector(".bar i");
+  const since = (Date.now() - v.polledAt) / 1000;
+  el.className = "job " + (b ? b.status : "queued");
+  if (!b) { s.textContent = "Checking…"; return; }
+  if (b.status === "queued") {
+    s.textContent = "Queued · #" + b.queue_position + " in line · waiting " + fmtTime(b.waited_s + since);
+  } else if (b.status === "generating") {
+    const st = b.total_steps ? " · step " + b.step + "/" + b.total_steps : "";
+    const what = b.model_loaded === false ? "Waiting for the model to load" : b.step ? "Generating" + st : "Encoding prompt";
+    s.textContent = what + " · " + fmtTime(b.elapsed_s + since);
+    bar.style.width = Math.round((b.progress || 0) * 100) + "%";
+  }
+}
+function finishCard(j, v, entry, err) {
+  const el = v.el; el.textContent = "";
+  el.className = "job " + (err ? "failed" : "done");
+  const body = document.createElement("div"); body.className = "body";
+  const p = document.createElement("div"); p.className = "p"; p.textContent = (j.mode === "edit" ? "✏️ " : "🎨 ") + j.prompt;
+  const s = document.createElement("div"); s.className = "s";
+  body.append(p, s);
+  if (entry) {
+    const img = document.createElement("img"); img.src = entry.thumb; img.alt = "result";
+    img.onclick = () => openViewer(entry);
+    el.appendChild(img);
+    s.textContent = "Done · " + entry.width + "×" + entry.height + " · seed " + entry.seed + " · " + fmtTime(entry.seconds || 0);
+  } else s.textContent = err;
+  const x = document.createElement("button"); x.type = "button"; x.className = "small ghost"; x.textContent = "✕";
+  x.ariaLabel = "dismiss"; x.onclick = () => removeCard(j.id);
+  el.append(body, x);
+}
+
+async function galleryEntryFor(id) {
+  const r = await api("/api/gallery?job=" + encodeURIComponent(id));
+  return r.status === 200 && r.body.items.length ? r.body.items[0] : null;
+}
+let polling = false;
+async function poll() {
+  if (polling) return; polling = true;
+  try {
+    for (const j of [...jobs]) {
+      const v = card(j.id);
+      let r;
+      try { r = await api("/sdcpp/v1/jobs/" + encodeURIComponent(j.id) + "?b64=0"); }
+      catch { renderJob(j, v); continue; } // offline for a moment: keep the job, try again
+      if (r.status === 200) {
+        v.last = r.body; v.polledAt = Date.now();
+        const st = r.body.status;
+        if (st === "completed") {
+          const im = (r.body.result && r.body.result.images || [])[0] || {};
+          const entry = (im.gallery_id && await galleryEntryFor(j.id)) || null;
+          dropJob(j.id);
+          finishCard(j, v, entry, entry ? null : "Done, but the picture was not saved to the gallery");
+          jobFinished(entry);
+        } else if (st === "failed" || st === "cancelled") {
+          dropJob(j.id);
+          finishCard(j, v, null, (st === "cancelled" ? "Cancelled: " : "Failed: ") + errText(r.body, 500));
+          if (st === "failed") toast("Failed: " + errText(r.body, 500), true);
+        } else renderJob(j, v);
+      } else if (r.status === 404 || r.status === 410) {
+        // The server forgot the job (it expired, or the server restarted). If it finished, the
+        // gallery has it; otherwise it is gone.
+        const entry = await galleryEntryFor(j.id).catch(() => null);
+        dropJob(j.id);
+        if (entry) { finishCard(j, v, entry); jobFinished(entry); }
+        else finishCard(j, v, null, "Lost: the server no longer knows this job (it restarted before finishing?). Submit it again.");
+      } else renderJob(j, v); // 5xx / proxy hiccup: retry next round
+    }
+  } finally { polling = false; }
+}
+function jobFinished(entry) {
+  health();
+  if (!entry) return;
+  toast("Done ✓");
+  if (!$("tab-gallery").classList.contains("on")) $("badge").textContent = (+$("badge").textContent || 0) + 1;
+  refreshGallery();
+}
+// Tick the clocks every second between polls; poll every POLL_MS while visible.
+setInterval(() => { for (const j of jobs) { const v = view.get(j.id); if (v) renderJob(j, v); } }, 1000);
+let timer = null;
+function startPolling() { if (!timer) timer = setInterval(() => jobs.length && poll(), POLL_MS); poll(); health(); }
+function stopPolling() { clearInterval(timer); timer = null; }
+document.addEventListener("visibilitychange", () => (document.hidden ? stopPolling() : startPolling()));
+window.addEventListener("pageshow", startPolling);
+window.addEventListener("online", startPolling);
+window.addEventListener("focus", () => poll());
+
+// ------------------------------------------------------------------ health
+async function health() {
+  const pill = $("status");
+  try {
+    const r = await api("/health");
+    const b = r.body || {};
+    if (b.model_loaded) {
+      const q = b.queue_length || 0;
+      pill.className = "pill ok"; pill.textContent = b.busy ? "busy" + (q ? " · " + q + " waiting" : "") : "ready";
+    } else if (b.loading) { pill.className = "pill warn"; pill.textContent = "loading model…"; }
+    else { pill.className = "pill bad"; pill.textContent = "error"; pill.title = b.error || ""; }
+  } catch { pill.className = "pill bad"; pill.textContent = "offline"; }
+}
+setInterval(() => !document.hidden && health(), 10000);
+$("status").onclick = () => $("status").title && toast($("status").title, true);
+
+// ------------------------------------------------------------------ gallery
+let gallery = [], galleryTotal = 0;
+async function refreshGallery(more) {
+  const offset = more ? gallery.length : 0;
+  const r = await api("/api/gallery?limit=60&offset=" + offset).catch(() => null);
+  if (!r || r.status !== 200) return;
+  gallery = more ? gallery.concat(r.body.items) : r.body.items;
+  galleryTotal = r.body.total;
+  const grid = $("grid"); grid.textContent = "";
+  for (const e of gallery) {
+    const img = document.createElement("img"); img.loading = "lazy"; img.src = e.thumb; img.alt = e.prompt || "";
+    img.onclick = () => openViewer(e);
+    grid.appendChild(img);
+  }
+  $("grid-empty").hidden = gallery.length > 0;
+  $("more").hidden = gallery.length >= galleryTotal;
+}
+$("more").onclick = () => refreshGallery(true);
+
+// ------------------------------------------------------------------ viewer
+let current = null;
+function openViewer(e) {
+  current = e;
+  $("v-img").src = e.image;
+  $("v-prompt").textContent = e.prompt || "";
+  const bits = [e.mode === "edit" ? "edit of " + e.inputs + " image" + (e.inputs === 1 ? "" : "s") : (e.ratio || ""),
+    e.width + "×" + e.height, "seed " + e.seed, e.steps + " steps", fmtTime(e.seconds || 0),
+    new Date(e.created * 1000).toLocaleString()];
+  $("v-info").textContent = bits.filter(Boolean).join(" · ");
+  $("v-dl").href = e.image; $("v-dl").download = "qwen-" + e.id + ".png";
+  $("viewer").classList.add("on");
+  history.pushState({ viewer: 1 }, ""); // the phone's back button closes the viewer
+}
+function closeViewer(fromPop) {
+  if (!$("viewer").classList.contains("on")) return;
+  $("viewer").classList.remove("on"); $("v-img").removeAttribute("src"); current = null;
+  if (!fromPop && history.state && history.state.viewer) history.back();
+}
+window.addEventListener("popstate", () => closeViewer(true));
+$("v-close").onclick = () => closeViewer();
+$("v-img").onclick = () => closeViewer();
+document.addEventListener("keydown", (ev) => ev.key === "Escape" && closeViewer());
+$("v-use").onclick = async () => {
+  const e = current; if (!e) return;
+  try {
+    const blob = await (await fetch(e.image)).blob();
+    if (await addImages([blob])) { closeViewer(); showTab("edit"); toast("Added as picture " + picks.length); }
+  } catch (err) { toast("Could not load the picture: " + err.message, true); }
+};
+$("v-reuse").onclick = () => {
+  const e = current; if (!e) return;
+  const edit = e.mode === "edit";
+  $(edit ? "e-prompt" : "g-prompt").value = e.prompt || "";
+  $(edit ? "e-seed" : "g-seed").value = e.seed;
+  $(edit ? "e-steps" : "g-steps").value = e.steps; $(edit ? "e-steps" : "g-steps").dispatchEvent(new Event("input"));
+  if (e.long_side) { $(edit ? "e-long" : "g-long").value = e.long_side; $(edit ? "e-long" : "g-long").dispatchEvent(new Event("input")); }
+  if (!edit && RATIOS.includes(e.ratio)) { ratio = e.ratio; drawRatios(); }
+  persistForm(); closeViewer(); showTab(edit ? "edit" : "gen");
+  toast(edit ? "Prompt and seed copied; add the images again" : "Prompt and seed copied");
+};
+
+// ------------------------------------------------------------------ go
+for (const j of jobs) renderJob(j, card(j.id));
+startPolling();
+refreshGallery();
+</script>
+</body>
+</html>
