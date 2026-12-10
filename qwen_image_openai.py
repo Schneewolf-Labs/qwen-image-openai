@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible and sd.cpp-native image APIs in front of a Gradio Qwen-Image app.
+"""OpenAI-compatible and sd.cpp-native image APIs for Qwen-Image, plus a small web UI.
 
-Standard library only; Python 3.10+.
+Two engines:
+  --engine upstream (default)  forward to the Qwen-Image Gradio app at --upstream.
+                               Standard library only; Python 3.10+.
+  --engine local               load the model in this process (qwen_engine.py: torch, diffusers,
+                               optimum-quanto) and serve a mobile web UI at /. Every request goes
+                               through one FIFO job queue, one job on the GPU at a time.
 
 Endpoints (OpenAI Images API, Schneewolf image API v1 -- synchronous):
   GET  /health                  -> 200 {"ok": true} if the Gradio upstream answers, else 503
@@ -16,6 +21,12 @@ Endpoints (stable-diffusion.cpp native "sdcpp API" -- asynchronous jobs, for Fir
   POST /sdcpp/v1/jobs/{id}/cancel      -> cancels a queued job; 409 once it is generating
 
 Both APIs share one upstream lock, so only one Gradio job ever runs at a time.
+
+Local engine only:
+  GET  /                               -> the web UI (qwen_ui.html)
+  GET  /api/gallery?limit=&offset=&job= -> saved results, newest first
+  GET  /gallery/{id}.png|.thumb.jpg    -> a saved result / its thumbnail
+  GET  /health                         -> model_loaded, loading, load_error, queue_length, busy
 
 Upstream calling convention (Gradio 6, api prefix /gradio_api):
   POST {base}/gradio_api/call/{fn}  {"data": [...]}   -> {"event_id": "..."}
@@ -44,7 +55,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 log = logging.getLogger("qwen_image_openai")
 
@@ -89,11 +100,12 @@ MODEL_INFO = {
 class ApiError(Exception):
     """An error that maps directly onto an OpenAI-shaped error response."""
 
-    def __init__(self, status, message, err_type=None):
+    def __init__(self, status, message, err_type=None, code=None):
         super().__init__(message)
         self.status = status
         self.message = message
         self.err_type = err_type or ("invalid_request_error" if status < 500 else "server_error")
+        self.code = code  # sd.cpp job error code; None means "generation_failed"
 
 
 def error_body(message, err_type):
@@ -378,7 +390,7 @@ class Adapter:
                  keep_finished=NATIVE_KEEP_FINISHED):
         self.model_id = model_id
         self.model_name = model_name
-        self.client = GradioClient(upstream, timeout=timeout)
+        self.client = GradioClient(upstream, timeout=timeout) if upstream else None
         self.queue_timeout = queue_timeout
         # The one upstream lock: OpenAI requests and native jobs both run under it.
         self.lock = threading.Lock()
@@ -612,7 +624,12 @@ class Adapter:
 
     def native_submit(self, body):
         """Validate an img_gen body and queue it. Returns the 202 submission object."""
-        spec = parse_native_request(body)
+        job = self._enqueue(parse_native_request(body))
+        return {"id": job.id, "kind": "img_gen", "status": job.status, "created": job.created,
+                "poll_url": "/sdcpp/v1/jobs/" + job.id}
+
+    def _enqueue(self, spec):
+        """Add a job to the FIFO queue (429 when full). Returns the NativeJob."""
         with self.jobs_cv:
             self._purge()
             pending = sum(1 for j in self.jobs.values() if j.status in ("queued", "generating"))
@@ -625,13 +642,17 @@ class Adapter:
             self.queue.append(jid)
             self._ensure_worker()
             self.jobs_cv.notify_all()
-            return {"id": jid, "kind": "img_gen", "status": job.status, "created": job.created,
-                    "poll_url": "/sdcpp/v1/jobs/" + jid}
+            return job
 
-    def native_job(self, jid):
+    def native_job(self, jid, include_images=True):
         with self.jobs_cv:
             self._purge()
-            return self._job_json(self._lookup(jid))
+            out = self._job_json(self._lookup(jid))
+        if not include_images and out.get("result"):
+            # ?b64=0: the web UI loads the picture from the gallery instead of inline base64.
+            out["result"] = dict(out["result"], images=[
+                {k: v for k, v in im.items() if k != "b64_json"} for im in out["result"].get("images", [])])
+        return out
 
     def native_cancel(self, jid):
         with self.jobs_cv:
@@ -713,10 +734,10 @@ class Adapter:
                     job = self.jobs[jid]
                     job.start()
                 try:
-                    result = self._native_execute(job.spec)
+                    result = self._execute_job(job)
                 except ApiError as e:
                     log.warning("native job %s failed: %s", jid, e.message)
-                    outcome = ("failed", None, {"code": "generation_failed", "message": e.message})
+                    outcome = ("failed", None, {"code": e.code or "generation_failed", "message": e.message})
                 except Exception as e:  # noqa: BLE001 -- a worker must never die
                     log.exception("native job %s crashed", jid)
                     outcome = ("failed", None, {"code": "generation_failed",
@@ -728,6 +749,10 @@ class Adapter:
                     self.jobs_cv.notify_all()
             finally:
                 self.lock.release()
+
+    def _execute_job(self, job):
+        """Run one queued job (worker thread, under self.lock). LocalAdapter overrides this."""
+        return self._native_execute(job.spec)
 
     def _native_execute(self, spec):
         """Run one native job upstream. Caller holds self.lock."""
@@ -785,8 +810,11 @@ class NativeJob:
         self.created = int(time.time())
         self.started = None
         self.completed = None
+        self.created_mono = time.monotonic()
         self.started_mono = None
         self.finished_mono = None
+        self.step = 0  # denoising steps done, when the engine reports them (local mode)
+        self.total_steps = None
         self.result = None
         self.error = None
         # No real progress comes back from Gradio, so "generating" progress is a time-based
@@ -810,6 +838,8 @@ class NativeJob:
     def progress(self):
         if self.status == "completed":
             return 1.0
+        if self.status == "generating" and self.total_steps:
+            return round(min(0.99, self.step / float(self.total_steps)), 3)
         if self.status == "generating":
             elapsed = time.monotonic() - self.started_mono
             return round(min(0.95, elapsed / self.expected_seconds), 3)
@@ -910,6 +940,238 @@ def parse_native_request(body):
             "seed": seed, "steps": steps, "output_format": of}
 
 
+# --------------------------------------------------------------------------- local engine
+
+
+LOCAL_OUTPUT_FORMATS = ["png", "webp", "jpeg"]
+
+
+class LocalAdapter(Adapter):
+    """--engine local: the model runs in this process (qwen_engine), no Gradio.
+
+    Every request -- OpenAI (synchronous), sd.cpp native job, web UI -- becomes a job in the one
+    FIFO queue, which a single worker thread drains, so the GPU only ever runs one job. A
+    synchronous request just waits for its job; if its client goes away the job still finishes
+    and lands in the gallery.
+
+    engine: a qwen_engine.Engine (or anything with wait_ready/generate/status);
+    gallery: a qwen_engine.Gallery.
+    """
+
+    serves_ui = True
+
+    def __init__(self, engine, gallery, model_id="qwen-image-2.1", timeout=900.0, queue_timeout=1800.0,
+                 model_name="Qwen-Image 2.1", max_queue=NATIVE_MAX_QUEUE, job_ttl=NATIVE_JOB_TTL,
+                 keep_finished=NATIVE_KEEP_FINISHED):
+        super().__init__(None, model_id=model_id, timeout=timeout, queue_timeout=queue_timeout,
+                         model_name=model_name, max_queue=max_queue, job_ttl=job_ttl,
+                         keep_finished=keep_finished)
+        self.engine = engine
+        self.gallery = gallery
+        self.timeout = timeout
+
+    # ---- read-only endpoints
+
+    def health(self):
+        st = self.engine.status()
+        with self.jobs_cv:
+            queued = len(self.queue)
+            generating = sum(1 for j in self.jobs.values() if j.status == "generating")
+        ok = bool(st.get("model_loaded"))
+        body = {"ok": ok, "engine": "local", "model": self.model_id}
+        body.update(st)
+        body.update({"queue_length": queued, "busy": generating > 0,
+                     "native_jobs_pending": queued + generating})
+        if not ok:
+            body["error"] = ("model failed to load: %s" % st["load_error"] if st.get("load_error")
+                             else "model is loading")
+        return (200 if ok else 503), body
+
+    def native_capabilities(self):
+        caps = super().native_capabilities()
+        caps["output_formats"] = list(LOCAL_OUTPUT_FORMATS)
+        caps["output_formats_by_mode"] = {"img_gen": list(LOCAL_OUTPUT_FORMATS)}
+        caps["defaults"]["output_format"] = "png"  # the same dict as defaults_by_mode.img_gen
+        return caps
+
+    def gallery_list(self, query):
+        qs = urllib.parse.parse_qs(query)
+        limit = _as_int(qs.get("limit", [None])[-1], "limit") or 60
+        offset = _as_int(qs.get("offset", [None])[-1], "offset") or 0
+        items, total = self.gallery.list(limit=max(1, min(200, limit)), offset=max(0, offset),
+                                         job=qs.get("job", [None])[-1])
+        return {"items": items, "total": total}
+
+    # ---- submission
+
+    @staticmethod
+    def _check_images(refs):
+        if not refs:
+            return
+        import qwen_engine
+
+        try:
+            qwen_engine.open_images(refs)
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def native_submit(self, body):
+        spec = parse_native_request(body)
+        if spec["output_format"] and spec["output_format"] not in LOCAL_OUTPUT_FORMATS:
+            raise ApiError(400, "output_format must be one of %s" % ", ".join(LOCAL_OUTPUT_FORMATS))
+        self._check_images(spec["refs"])
+        client = body.get("client")
+        spec.update(n=1, source=client if client in ("web-ui",) else "sdcpp")
+        job = self._enqueue(spec)
+        return {"id": job.id, "kind": "img_gen", "status": job.status, "created": job.created,
+                "poll_url": "/sdcpp/v1/jobs/" + job.id}
+
+    def generations(self, params):
+        if not isinstance(params, dict):
+            raise ApiError(400, "request body must be a JSON object")
+        p = self._common(params)
+        ratio, long_side = map_size(p["size"])
+        return self._openai(p, [], ratio, long_side)
+
+    def edits(self, fields, files):
+        p = self._common(fields)
+        images = [f for f in files if re.fullmatch(r"image(\[\d*\])?", f[0])]
+        if not images:
+            raise ApiError(400, "at least one 'image' file is required")
+        if len(images) > MAX_EDIT_IMAGES:
+            raise ApiError(400, "at most %d images are supported" % MAX_EDIT_IMAGES)
+        refs = [data for _, _, _, data in images]
+        self._check_images(refs)
+        return self._openai(p, refs, None, long_side_for(p["size"]))
+
+    def _openai(self, p, refs, ratio, long_side):
+        spec = {"prompt": p["prompt"], "refs": refs, "ratio": ratio or "1:1", "long_side": long_side,
+                "seed": p["seed"], "steps": p["steps"] or STEPS_DEFAULT,
+                "output_format": p["output_format"], "n": p["n"], "source": "openai"}
+        job = self._enqueue(spec)
+        result = self._wait(job)
+        with self.jobs_cv:
+            # This request has the pictures now; the finished job (still pollable for a while)
+            # keeps only their gallery URLs, not megabytes of base64.
+            job.result = dict(result, images=[{k: v for k, v in im.items() if k != "b64_json"}
+                                              for im in result["images"]])
+        sw = {"model": self.model_id, "seed": result["seed"], "steps": result["steps"],
+              "size": result["size"], "elapsed_ms": result["elapsed_ms"],
+              "output_format": result["output_format"], "job_id": job.id,
+              "gallery_id": result["images"][0].get("gallery_id")}
+        if p["n"] > 1:
+            sw["seeds"] = [im["seed"] for im in result["images"]]
+            sw["images"] = [{"seed": im["seed"], "size": im["size"], "steps": result["steps"],
+                             "seconds": im["seconds"]} for im in result["images"]]
+        return {
+            "created": int(time.time()),
+            "data": [{"b64_json": im["b64_json"], "revised_prompt": None} for im in result["images"]],
+            "output_format": result["output_format"],
+            "size": result["size"],
+            "schneewolf": sw,
+        }
+
+    def _enqueue(self, spec):
+        spec["ref_count"] = len(spec["refs"])  # finish() drops the bytes; the mode stays known
+        return super()._enqueue(spec)
+
+    def _wait(self, job):
+        """Block until a job finishes; its result, or an ApiError carrying its error message."""
+        deadline = time.monotonic() + self.queue_timeout + self.timeout
+        with self.jobs_cv:
+            while job.finished_mono is None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ApiError(504, "gave up waiting after %ds; the job keeps running as %s "
+                                        "(GET /sdcpp/v1/jobs/%s)" % (deadline - job.created_mono, job.id, job.id))
+                self.jobs_cv.wait(left)
+        if job.status == "completed":
+            return job.result
+        err = job.error or {}
+        message = err.get("message") or "generation failed with no details (job %s)" % job.id
+        if job.status == "cancelled":
+            raise ApiError(409, message)
+        status = {"model_unavailable": 503, "bad_input": 400}.get(err.get("code"), 500)
+        raise ApiError(status, message, code=err.get("code"))
+
+    # ---- the worker
+
+    def _job_json(self, job):
+        out = super()._job_json(job)
+        now = time.monotonic()
+        started, finished = job.started_mono, job.finished_mono
+        out.update({
+            "mode": "edit" if job.spec["ref_count"] else "generate",
+            "prompt": job.spec["prompt"],
+            "step": job.step,
+            "total_steps": job.total_steps or job.spec["steps"] * job.spec.get("n", 1),
+            "waited_s": round((started or finished or now) - job.created_mono, 1),
+            "elapsed_s": round((finished or now) - started, 1) if started else 0.0,
+            "queue_length": len(self.queue),
+            "model_loaded": self.engine.loaded,  # a job can be "generating" while the model loads
+        })
+        return out
+
+    def _execute_job(self, job):
+        """Run one job on the engine (worker thread). Raises ApiError with a real message."""
+        import qwen_engine
+
+        spec = job.spec
+        try:
+            self.engine.wait_ready()
+        except qwen_engine.EngineError as e:
+            raise ApiError(503, str(e), code="model_unavailable")
+        try:
+            images = qwen_engine.open_images(spec["refs"]) if spec["refs"] else None
+        except ValueError as e:
+            raise ApiError(400, str(e), code="bad_input")
+        mode = "edit" if images else "generate"
+        n, steps = spec.get("n", 1), spec["steps"]
+        fmt = spec["output_format"] or "png"
+        base_seed = qwen_engine.pick_seed(spec["seed"])
+        job.total_steps = n * steps
+        t0 = time.monotonic()
+        out = []
+        for i in range(n):
+            def on_step(done, total, i=i):
+                job.step = i * total + done
+
+            try:
+                img, info = self.engine.generate(spec["prompt"], images, spec["ratio"], spec["long_side"],
+                                                 steps, base_seed + i, on_step)
+            except qwen_engine.EngineError as e:
+                raise ApiError(500, str(e) or type(e).__name__, code=e.code)
+            meta = {"prompt": spec["prompt"], "mode": mode, "seed": info["seed"], "steps": steps,
+                    "long_side": spec["long_side"], "ratio": None if images else spec["ratio"],
+                    "inputs": len(images or []), "seconds": info["seconds"], "info": info["text"],
+                    "job_id": job.id, "source": spec.get("source")}
+            try:
+                entry = self.gallery.save(img, meta)
+            except OSError as e:  # a full disk must not lose the picture the client is waiting for
+                log.warning("gallery: could not save %s: %s", job.id, e)
+                entry = {}
+            log.info("%s %d/%d (%s, %s): %s -> %s", mode, i + 1, n, job.id, spec.get("source"),
+                     info["text"], entry.get("id", "(not saved)"))
+            out.append({"index": i, "b64_json": base64.b64encode(qwen_engine.encode_image(img, fmt)).decode("ascii"),
+                        "seed": info["seed"], "size": "%dx%d" % (img.width, img.height),
+                        "seconds": info["seconds"], "gallery_id": entry.get("id"),
+                        "url": entry.get("image"), "thumb": entry.get("thumb")})
+        first = out[0]
+        w, h = first["size"].split("x")
+        return {
+            "output_format": fmt,
+            "images": out,
+            "model": self.model_id,
+            "mode": mode,
+            "seed": first["seed"],
+            "steps": steps,
+            "size": first["size"],
+            "width": int(w),
+            "height": int(h),
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+
 # --------------------------------------------------------------------------- HTTP layer
 
 
@@ -922,18 +1184,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.adapter
 
     def log_message(self, fmt, *args):
-        # Firn polls a job every half second; those GETs would bury everything else at INFO.
-        polling = getattr(self, "command", None) == "GET" and str(getattr(self, "path", "")).startswith("/sdcpp/v1/jobs/")
+        # Firn and the web UI poll jobs every second or so, and the UI pulls gallery thumbnails;
+        # those GETs would bury everything else at INFO.
+        polling = getattr(self, "command", None) == "GET" and str(getattr(self, "path", "")).startswith(
+            ("/sdcpp/v1/jobs/", "/gallery/", "/api/gallery", "/health"))
         (log.debug if polling else log.info)("%s %s", self.address_string(), fmt % args)
 
     def _send(self, status, obj):
-        body = json.dumps(obj).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        self._send_bytes(status, json.dumps(obj).encode("utf-8"), "application/json", cache=None)
 
     def _guard(self, fn, native=False):
         """native=True: errors in sd-server's shape, {"error": "message"}; else OpenAI's."""
@@ -948,6 +1206,43 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("unhandled error")
             msg = "internal error: %s" % e
             self._send(500, {"error": msg} if native else error_body(msg, "server_error"))
+
+    def _send_bytes(self, status, data, ctype, cache="no-cache"):
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            if cache:
+                self.send_header("Cache-Control", cache)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            # The client gave up (phone locked, curl killed). Whatever it asked for already ran.
+            self.close_connection = True
+            log.info("%s went away before the %d response to %s %s", self.address_string(), status,
+                     self.command, self.path.split("?")[0])
+
+    def _ui_get(self, path):
+        """Web UI routes (local engine only). Returns True if handled."""
+        if path == "/":
+            with open(UI_HTML, "rb") as f:
+                self._send_bytes(200, f.read(), "text/html; charset=utf-8")
+            return True
+        if path == "/api/gallery":
+            self._guard(lambda: (200, self.adapter.gallery_list(urllib.parse.urlsplit(self.path).query)))
+            return True
+        if path.startswith("/gallery/"):
+            fpath = self.adapter.gallery.path_for(path[len("/gallery/"):])
+            if fpath is None:
+                self._send(404, error_body("no such picture", "invalid_request_error"))
+                return True
+            with open(fpath, "rb") as f:
+                data = f.read()
+            ctype = "image/png" if fpath.endswith(".png") else "image/jpeg"
+            self._send_bytes(200, data, ctype, cache="public, max-age=31536000, immutable")
+            return True
+        return False
 
     def _read_body(self):
         try:
@@ -972,10 +1267,14 @@ class Handler(BaseHTTPRequestHandler):
                     return 200, self.adapter.native_capabilities()
                 m = self._JOB.fullmatch(path)
                 if m:
-                    return 200, self.adapter.native_job(m.group(1))
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    images = qs.get("b64", ["1"])[-1].lower() not in ("0", "false", "no")
+                    return 200, self.adapter.native_job(m.group(1), include_images=images)
                 raise ApiError(404, "no route for GET %s" % path)
 
             return self._guard(native, native=True)
+        if getattr(self.adapter, "serves_ui", False) and self._ui_get(path):
+            return
 
         def handle():
             if path == "/health":
@@ -1032,6 +1331,9 @@ class Handler(BaseHTTPRequestHandler):
         self._guard(handle)
 
 
+UI_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen_ui.html")
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -1046,8 +1348,17 @@ class Server(ThreadingHTTPServer):
 def main(argv=None):
     env = os.environ.get
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--engine", choices=["upstream", "local"], default=env("QWEN_ENGINE", "upstream"),
+                    help="upstream: forward to the Gradio app at --upstream (stdlib only). local: load "
+                         "the model in this process (needs torch/diffusers; see qwen_engine.py) and "
+                         "serve the web UI at / (env QWEN_ENGINE)")
     ap.add_argument("--upstream", default=env("QWEN_UPSTREAM", "http://127.0.0.1:19181"),
                     help="Gradio app base URL (env QWEN_UPSTREAM)")
+    ap.add_argument("--weights", choices=["int8", "fp8", "bf16"], default=env("QWEN_WEIGHTS", "int8"),
+                    help="local engine: transformer weights (env QWEN_WEIGHTS). The text encoder is set "
+                         "by QWEN_TE_DEVICE / QWEN_TE_WEIGHTS; see qwen_engine.py")
+    ap.add_argument("--output-dir", default=env("QWEN_OUTPUT_DIR", "~/qwen-image-outputs"),
+                    help="local engine: where results (the web UI gallery) are kept (env QWEN_OUTPUT_DIR)")
     ap.add_argument("--host", default=env("QWEN_HOST", "0.0.0.0"), help="bind address (env QWEN_HOST)")
     ap.add_argument("--port", type=int, default=int(env("QWEN_PORT", "19182")),
                     help="bind port (env QWEN_PORT)")
@@ -1066,12 +1377,27 @@ def main(argv=None):
 
     logging.basicConfig(level=args.log_level.upper(), stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    adapter = Adapter(args.upstream, model_id=args.model_id, timeout=args.timeout,
-                      queue_timeout=args.queue_timeout, model_name=args.model_name,
-                      max_queue=args.max_queue)
-    srv = Server((args.host, args.port), adapter)
-    log.info("serving %s on http://%s:%d -> upstream %s", args.model_id, args.host, args.port,
-             args.upstream)
+    if args.engine == "local":
+        import qwen_engine  # torch, diffusers & co: only ever imported in local mode
+
+        cfg = qwen_engine.EngineConfig.from_env(args.weights)
+        gallery = qwen_engine.Gallery(args.output_dir)
+        engine = qwen_engine.Engine(cfg)
+        adapter = LocalAdapter(engine, gallery, model_id=args.model_id, timeout=args.timeout,
+                               queue_timeout=args.queue_timeout, model_name=args.model_name,
+                               max_queue=args.max_queue)
+        srv = Server((args.host, args.port), adapter)  # bind first: a busy port fails before the load
+        engine.start()
+        log.info("serving %s on http://%s:%d (local engine: %s; loading %s; gallery %s, %d pictures)",
+                 args.model_id, args.host, args.port, cfg.describe(), cfg.model_dir, gallery.root,
+                 len(gallery.items))
+    else:
+        adapter = Adapter(args.upstream, model_id=args.model_id, timeout=args.timeout,
+                          queue_timeout=args.queue_timeout, model_name=args.model_name,
+                          max_queue=args.max_queue)
+        srv = Server((args.host, args.port), adapter)
+        log.info("serving %s on http://%s:%d -> upstream %s", args.model_id, args.host, args.port,
+                 args.upstream)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
